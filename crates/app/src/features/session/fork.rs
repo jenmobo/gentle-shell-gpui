@@ -1,20 +1,21 @@
 //! Native /fork selector. The backend supplies stable entry ids rather
 //! than the transcript's display indexes.
 
+use crate::shared::button::ActionButton;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use gentle_core::sessions::fork::{ForkMessage, candidates};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::json;
 
 use super::{SessionEvent, SessionView};
+use crate::shared::ui::ScrollArea as _;
 use crate::shared::{language, ui};
 
 pub(crate) struct ForkEvent;
@@ -76,7 +77,7 @@ impl ForkView {
                 },
             ),
             cx.observe(&session, |this, _, cx| {
-                if this.creating && this.session.read(cx).process().is_none() {
+                if this.creating && !this.session.read(cx).local_backend_up() {
                     this.creating = false;
                     this.messages.clear();
                     this.selected = None;
@@ -116,7 +117,7 @@ impl ForkView {
         let conversation = self.conversation;
         let original = self.original.clone();
         let sent = self.session.update(cx, |agent, cx| {
-            if agent.process().is_none() || agent.fork_pending {
+            if !agent.local_backend_up() || agent.fork_pending {
                 return false;
             }
             agent.request(
@@ -193,7 +194,7 @@ impl ForkView {
             {
                 return Err(language::text(cx, "session.fork.conversation_changed"));
             }
-            if agent.process().is_none()
+            if !agent.local_backend_up()
                 || agent.fork_pending
                 || agent.stoppable()
                 || agent.usage.compacting
@@ -409,7 +410,7 @@ impl Render for ForkView {
                                 .child(self.title.clone()),
                         )
                         .child(
-                            Button::new("fork-close")
+                            ActionButton::new("fork-close")
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))
@@ -438,7 +439,7 @@ impl Render for ForkView {
                         .flex_1()
                         .min_h_0()
                         .max_h(rems(340. / 16.))
-                        .overflow_y_scroll()
+                        .scroll_y()
                         .px_4()
                         .pb_3()
                         .child(list),
@@ -463,14 +464,13 @@ impl Render for ForkView {
                                 }),
                         )
                         .child(
-                            Button::new("fork-cancel")
-                                .ghost()
+                            ActionButton::new("fork-cancel")
                                 .small()
                                 .label(if creating { close } else { cancel })
                                 .on_click(cx.listener(|_, _, _, cx| cx.emit(ForkEvent))),
                         )
                         .child(
-                            Button::new("fork-create")
+                            ActionButton::new("fork-create")
                                 .primary()
                                 .small()
                                 .icon(Icon::new(IconName::GitBranch))

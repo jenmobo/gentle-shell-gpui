@@ -13,12 +13,14 @@ use pi_rpc::{UiAnswer, UiMethod};
 
 use crate::shared::{language, ui};
 use gentle_core::double_interrupt::{self, Outcome};
+use gentle_core::skill_source::{SkillScope, SkillSource};
 use gentle_core::transcript::{NoticeLevel, Transcript};
 
 mod agents;
 mod agents_dock;
 mod attachments;
 pub(crate) mod builtins;
+pub mod chat_width;
 mod events;
 mod fork;
 pub mod input_style;
@@ -35,6 +37,7 @@ mod reads;
 mod rpc;
 mod state;
 mod submit;
+pub mod thinking_view;
 pub mod todo_style;
 mod view;
 pub use view::todo_styles::{TodoBrief, tab_ring};
@@ -74,6 +77,10 @@ pub enum SessionEvent {
     /// [`SessionView::model_choices`]. Streaming
     /// output does not emit it, so the window need not redraw per token.
     ChromeChanged,
+    /// A message was sent to the agent (and taken), or its reply finished:
+    /// the tab moves to the front when tabs are ordered by activity.
+    /// Streaming output, failed sends and stopped turns don't emit it.
+    Activity,
     /// The session's Agents window was opened or closed.
     AgentsPanelChanged,
     /// A helper was picked in the composer's Helpers card: show its
@@ -106,7 +113,8 @@ pub enum SessionEvent {
     /// A shell tool drove a device (adb, simctl, Maestro…): the tray shows it
     /// as what the agent is doing with that device.
     DeviceCommand(gentle_core::devices::DeviceCommand),
-    /// The user asked for a page (`/web`): the window shows it in a card.
+    /// The user asked for a page (`/web`, a web link clicked in an answer):
+    /// the window shows it in a card.
     OpenWeb(String),
     /// A tool printed a local web app's URL: the window keeps it in its
     /// instance tray until the user looks.
@@ -124,6 +132,9 @@ pub enum SessionEvent {
     /// the workspace's folder: the window moves the tab there
     /// ([`SessionView::change_cwd`]), leaving its saved one behind.
     NewInWorkspace,
+    /// A toast this tab raised was clicked: the window shows the tab (its
+    /// workspace, its tab, its pane).
+    Reveal,
 }
 
 /// What the window reads from a tab, to emit [`SessionEvent::ChromeChanged`]
@@ -187,6 +198,27 @@ pub struct SessionView {
     /// This conversation is on screen with nothing over the window (the
     /// workspace says so): its web views may show.
     web_shown: bool,
+    /// Another machine's session this tab follows instead of a backend of
+    /// its own: conversation-only, never saved.
+    remote: Option<crate::features::remote::SessionRef>,
+    /// The connection to that machine was lost and the tab waits for it.
+    reconnecting: bool,
+    /// The session of this machine's server the tab's agent runs in, once
+    /// it does: a restart starts it again there, under the same id.
+    served: Option<String>,
+    /// The next start only follows `served` again (it already runs there),
+    /// instead of starting it again.
+    attach_served: bool,
+    /// "Leave running in background": closing the tab only detaches from
+    /// its server's session, which then lists detached.
+    keep_running: bool,
+    /// The person answered "End it on <machine>": closing the tab ends the
+    /// agent there, though its machine wouldn't end it on its own.
+    end_remote: bool,
+    /// The last snapshot of that session: how many of its messages were
+    /// settled (all but the last, which may have been mid-turn), and a hash
+    /// of its session id and them (`rpc::conversation_key`).
+    remote_shown: Option<(usize, u64)>,
     composer: Entity<TextareaState>,
     /// The composer has the keyboard: its border takes the accent.
     composer_focused: bool,
@@ -248,6 +280,8 @@ pub struct SessionView {
     prompt_history: gentle_core::prompt_history::PromptHistory,
     /// Each skill's folder, by name (without `skill:`).
     skill_dirs: Vec<(String, PathBuf)>,
+    /// Where each skill comes from, by command name (`skill:…`).
+    skill_sources: HashMap<String, SkillSource>,
     session_name: Option<String>,
     session_file: Option<PathBuf>,
     fork_pending: bool,
@@ -315,6 +349,30 @@ pub struct SessionView {
 }
 
 impl EventEmitter<SessionEvent> for SessionView {}
+
+/// Where a skill comes from, as the `/` menu and the palette word it:
+/// the package spec or folder with its scope, the package a launch option
+/// loaded it from, or an unknown source.
+pub fn skill_source_text(source: &SkillSource, cx: &App) -> String {
+    let scoped = |place: &str, scope: &Option<SkillScope>| {
+        let key = match scope {
+            Some(SkillScope::User) => "session.skill_source.user",
+            Some(SkillScope::Project) => "session.skill_source.project",
+            Some(SkillScope::Temporary) => "session.skill_source.temporary",
+            None => return place.to_string(),
+        };
+        format!("{place} · {}", language::text(cx, key))
+    };
+    match source {
+        SkillSource::Package { spec, scope } => scoped(spec, scope),
+        SkillSource::Folder { dir, scope } => scoped(dir, scope),
+        SkillSource::Launch { from } => format!(
+            "{from} · {}",
+            language::text(cx, "session.skill_source.launch")
+        ),
+        SkillSource::Unknown => language::text(cx, "session.skill_source.unknown"),
+    }
+}
 
 impl SessionView {
     /// `start_now: false` defers the backend until [`Self::ensure_started`]
@@ -438,8 +496,12 @@ impl SessionView {
             cx.observe_global::<crate::shared::themes::Themes>(|this, cx| this.redraw_diagrams(cx)),
             // Configuration › Appearance › Input style changed: draw in it.
             input_style::follow(cx),
+            // Configuration › Appearance › Conversation width changed.
+            chat_width::follow(cx),
             // Configuration › Appearance › Task list changed: show it so.
             todo_style::follow(cx),
+            // Thinking shown or hidden (the effort card): every tab follows.
+            thinking_view::follow(cx),
             // A language chosen later: the composer and the two pickers keep
             // the prompt they were made with until they are given the new one.
             cx.observe_global_in::<language::InterfaceLanguage>(window, |this, window, cx| {
@@ -468,6 +530,13 @@ impl SessionView {
             canvas: None,
             runs_on: None,
             web_shown: false,
+            remote: None,
+            reconnecting: false,
+            served: None,
+            attach_served: false,
+            keep_running: false,
+            end_remote: false,
+            remote_shown: None,
             composer,
             composer_focused: false,
             composer_pulse: None,
@@ -500,6 +569,7 @@ impl SessionView {
             commands: Vec::new(),
             prompt_history: Default::default(),
             skill_dirs: Vec::new(),
+            skill_sources: HashMap::new(),
             session_name: None,
             session_file: None,
             fork_pending: false,
@@ -563,8 +633,144 @@ impl SessionView {
         self.live_layer.clone()
     }
 
-    /// What the tab is called: [`Self::named_title`], else the folder.
+    /// A tab following another machine's session `at`; `cwd` is the
+    /// workspace's folder. It attaches when first shown.
+    pub fn new_remote(
+        cwd: PathBuf,
+        at: crate::features::remote::SessionRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new(cwd, None, window, cx, false);
+        this.remote = Some(at);
+        this
+    }
+
+    /// A local tab for the session `id` already running in this machine's
+    /// server, in `cwd`: it follows that agent when first shown.
+    pub fn new_served(
+        cwd: PathBuf,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new(cwd, None, window, cx, false);
+        this.served = Some(id);
+        this.attach_served = true;
+        this
+    }
+
+    /// The session of this machine's server the tab's agent runs in.
+    pub fn served(&self) -> Option<&str> {
+        self.served.as_deref()
+    }
+
+    /// The server session this tab's agent runs in, as its machine's key
+    /// and the session's id: this machine's, or another machine's server.
+    /// A paired machine's tab isn't one: closing it detaches unless the
+    /// person answered "End it there".
+    pub fn on_server(&self, cx: &App) -> Option<(String, String)> {
+        match (&self.served, &self.remote) {
+            (Some(served), _) => Some((
+                gentle_core::remote_machines::THIS_MACHINE.to_string(),
+                served.clone(),
+            )),
+            (None, Some(at)) if crate::features::remote::is_server(&at.machine, cx) => {
+                Some((at.machine.clone(), at.session.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Closing the tab leaves its agent running in its server, detached,
+    /// instead of ending it.
+    pub fn leave_running(&mut self) {
+        self.keep_running = true;
+    }
+
+    /// The person answered "End it on <machine>": closing the tab ends its
+    /// agent there, with the undo window when that machine offers one.
+    pub fn end_on_close(&mut self) {
+        self.end_remote = true;
+    }
+
+    /// Whether closing the tab sends nothing today: its agent runs on a
+    /// paired machine, or on a server whose connection doesn't offer the
+    /// undo window. Those ask first; a session this app's own server runs,
+    /// and a server that offers undo, keep their own close.
+    pub fn close_needs_asking(&self, cx: &App) -> bool {
+        let Some(at) = &self.remote else {
+            return false;
+        };
+        !crate::features::remote::is_server(&at.machine, cx)
+            || !crate::features::remote::offers_close_undo(&at.machine, cx)
+    }
+
+    /// The person closed this tab: an agent its server runs ends there,
+    /// kept running hidden for [`UNDO_CLOSE_SECS`] first so reopening the
+    /// tab follows it again as it was. A paired machine, or a server that
+    /// doesn't offer undo, ends only when the person answered "End it
+    /// there"; left running, nothing is sent.
+    ///
+    /// [`UNDO_CLOSE_SECS`]: pi_rpc::remote::relay::UNDO_CLOSE_SECS
+    pub fn close_agent(&self, cx: &mut App) {
+        if self.keep_running {
+            return;
+        }
+        let undo = Some(pi_rpc::remote::relay::UNDO_CLOSE_SECS);
+        if let Some(served) = &self.served {
+            let here = gentle_core::remote_machines::THIS_MACHINE;
+            let _ = crate::features::remote::close_session(here, served, undo, cx);
+            return;
+        }
+        let Some(at) = &self.remote else {
+            return;
+        };
+        if self.close_needs_asking(cx) {
+            if self.end_remote {
+                let undo = crate::features::remote::offers_close_undo(&at.machine, cx)
+                    .then_some(pi_rpc::remote::relay::UNDO_CLOSE_SECS);
+                let _ = crate::features::remote::close_session(&at.machine, &at.session, undo, cx);
+            }
+            return;
+        }
+        let _ = crate::features::remote::close_session(&at.machine, &at.session, undo, cx);
+    }
+
+    /// Follow the server session `served` when it still runs there, on the
+    /// first start of a tab restored from the saved workspace.
+    pub fn follow_served(&mut self, served: Option<String>) {
+        self.attach_served = served.is_some();
+        self.served = served;
+    }
+
+    /// Whether the tab follows another machine's session.
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// The machine a remote tab's session runs on.
+    pub fn remote_machine(&self) -> Option<&str> {
+        self.remote.as_ref().map(|at| at.machine_name.as_str())
+    }
+
+    /// The other machine's session a remote tab follows.
+    pub fn remote_session(&self) -> Option<&crate::features::remote::SessionRef> {
+        self.remote.as_ref()
+    }
+
+    /// Whether a remote tab waits for its machine to be reachable again.
+    #[cfg(test)]
+    pub(crate) fn reconnecting(&self) -> bool {
+        self.reconnecting
+    }
+
+    /// What the tab is called: "<session> · <machine>" for another
+    /// machine's session, else [`Self::named_title`], else the folder.
     pub fn title(&self) -> String {
+        if let Some(at) = &self.remote {
+            return format!("{} · {}", at.title, at.machine_name);
+        }
         self.named_title()
             .unwrap_or_else(|| ui::split_path(&self.cwd).1)
     }
@@ -589,9 +795,37 @@ impl SessionView {
             })
     }
 
-    /// The title a restored tab had; see [`Self::named_title`].
-    pub fn set_restored_title(&mut self, title: Option<String>) {
+    /// The title a restored tab had; see [`Self::named_title`]. Without one,
+    /// its session file names it (its name, else its first prompt), read in
+    /// the background, so the tab, the sidebar and other machines see what it
+    /// is about before it starts.
+    pub fn set_restored_title(&mut self, title: Option<String>, cx: &mut Context<Self>) {
         self.restored_title = title;
+        self.sync_chrome(cx);
+        let (None, Some(file)) = (&self.restored_title, self.session_file()) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let title = cx
+                .background_executor()
+                .spawn(async move { crate::features::sessions::file_title(&file) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.restored_title.is_none() {
+                    this.restored_title = title;
+                    this.sync_chrome(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Its conversation was named in the file while no backend of this tab
+    /// ran it (the Sessions screen renamed it): the tab shows that name, which
+    /// is the one its backend reads when it resumes the file.
+    pub fn renamed_on_disk(&mut self, name: String, cx: &mut Context<Self>) {
+        self.session_name = Some(name);
+        self.sync_chrome(cx);
     }
 
     pub fn cwd(&self) -> &PathBuf {
@@ -682,12 +916,22 @@ impl SessionView {
     /// runs, then the session's Pi and extension commands. Unsupported user
     /// commands remain visible as SOON; internal channels are excluded.
     pub fn commands(&self) -> Vec<gentle_core::commands::SlashCommand> {
-        gentle_core::commands::menu(
+        let mut rows = gentle_core::commands::menu(
             builtins::BUILTINS,
             &self.desktop.sections().pi_commands(),
             &self.desktop.sections().extension_commands(),
             &self.commands,
-        )
+        );
+        // Every skill row says where it comes from, or that Pi did not say.
+        for row in rows.iter_mut().filter(|row| row.name.starts_with("skill:")) {
+            row.source = Some(
+                self.skill_sources
+                    .get(&row.name)
+                    .cloned()
+                    .unwrap_or(SkillSource::Unknown),
+            );
+        }
+        rows
     }
 
     /// The same availability policy used by the menus and direct submission.
@@ -741,10 +985,35 @@ impl SessionView {
             .or_else(|| self.session_file.clone())
     }
 
+    /// The conversation file its running backend has open now: `None`
+    /// while the backend is not up or is still switching to another one.
+    /// Renaming that file goes through `set_session_name` ([`Self::rename`]),
+    /// so the backend keeps the name and the tab title follows.
+    pub fn live_session_file(&self) -> Option<&PathBuf> {
+        if self.process().is_none() || self.backend.pending_session.is_some() {
+            return None;
+        }
+        self.session_file.as_ref()
+    }
+
     /// See the field: which conversation the tab shows, so the window can
     /// tell a notice from an earlier one in the same pane.
     pub fn conversation(&self) -> u64 {
         self.conversation
+    }
+
+    /// What the theme's scene reads of this conversation (`g.app`).
+    pub fn scene_app(&self) -> crate::shared::backdrop::AppState {
+        crate::shared::backdrop::AppState {
+            context: self
+                .usage
+                .context_percent
+                .map(|percent| (percent / 100.).clamp(0., 1.)),
+            tokens: self.usage.context_tokens,
+            window: self.usage.context_window,
+            compacting: self.usage.compacting,
+            compactions: self.usage.compactions,
+        }
     }
 
     /// Current model, then the reported default, then by provider, keeping catalog order.
@@ -783,6 +1052,15 @@ impl SessionView {
                 )
             })
             .collect()
+    }
+
+    /// The session's model as its agent last reported it: provider, id and
+    /// name.
+    pub fn current_model(&self) -> Option<(String, String, String)> {
+        self.models
+            .current
+            .as_ref()
+            .map(|m| (m.provider.clone(), m.id.clone(), m.name.clone()))
     }
 
     /// Whether the session's Agents window is open.
@@ -853,9 +1131,38 @@ impl SessionView {
         .detach();
     }
 
-    /// A toast in this tab's window, from code without one at hand.
+    /// A toast in this tab's window, from code without one at hand; a click
+    /// on it brings the person to this agent. A toast with its own click
+    /// (undo, retry) is pushed to the window directly instead.
     fn toast(&self, note: Notification, cx: &mut Context<Self>) {
+        self.toast_then(note, |_, _| {}, cx);
+    }
+
+    /// [`Self::toast`], and `then` runs on this tab after the click.
+    fn toast_then(
+        &self,
+        note: Notification,
+        then: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let note = Self::revealing(note, then, cx);
         self.in_window(cx, move |_, window, cx| window.push_notification(note, cx));
+    }
+
+    /// `note` with a click that shows this tab ([`SessionEvent::Reveal`]) and
+    /// runs `then` on it; once the tab is closed the click does nothing.
+    fn revealing(
+        note: Notification,
+        then: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Notification {
+        let tab = cx.entity().downgrade();
+        note.on_click(move |_, _, cx| {
+            let _ = tab.update(cx, |this, cx| {
+                cx.emit(SessionEvent::Reveal);
+                then(this, cx);
+            });
+        })
     }
 
     /// Whether this tab's window is frontmost and focused (false inside an
@@ -925,7 +1232,7 @@ impl SessionView {
             .is_some_and(|at| now.duration_since(at) < ESCAPE_SETTLE);
         let stoppable = self.stoppable() && !settling;
         match self.live.escape_stop.press(now, stoppable, held) {
-            Outcome::Close => self.stop(cx),
+            Outcome::Close => self.stop_and_send_queued(cx),
             Outcome::Hint => {
                 self.live.close_hints += 1;
                 cx.spawn(async move |this, cx| {

@@ -2,6 +2,7 @@
 //! conversation's items (tool cards, thinking, messages, notices). The
 //! composer, its pickers, dialogs and overlays live in the child modules.
 
+use crate::shared::button::ActionButton;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -9,7 +10,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenu, ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex, v_flex};
@@ -34,6 +34,7 @@ mod composer;
 mod dialogs;
 mod effort;
 mod history_picker;
+mod links;
 mod live;
 mod model_picker;
 mod path_menu;
@@ -44,6 +45,7 @@ mod rail;
 mod review;
 mod session_details;
 mod slash_menu;
+mod todo_board;
 mod todo_island;
 /// Room the message rail takes on the conversation's left edge.
 const RAIL_GUTTER: f32 = 18.;
@@ -113,11 +115,12 @@ fn composer_gutter(narrow: bool) -> Rems {
 }
 
 /// The composer's width in a pane `pane` px wide: the pane less its gutters
-/// (see [`composer_gutter`]), up to `COMPOSER_MAX`.
-fn composer_width(pane: f32, rem_size: Pixels) -> Pixels {
+/// (see [`composer_gutter`]), up to `max` (the reading width's
+/// `COMPOSER_MAX`, or none at full width: [`super::chat_width`]).
+fn composer_width(pane: f32, rem_size: Pixels, max: Option<Rems>) -> Pixels {
     let narrow = pane < f32::from(rems(NARROW / 16.).to_pixels(rem_size));
     let gutter = f32::from(composer_gutter(narrow).to_pixels(rem_size));
-    let max = f32::from(rems(COMPOSER_MAX / 16.).to_pixels(rem_size));
+    let max = max.map_or(f32::INFINITY, |max| f32::from(max.to_pixels(rem_size)));
     px((pane - 2. * gutter).min(max).max(0.))
 }
 
@@ -238,6 +241,11 @@ impl SessionView {
     /// the list's measurements. Only items from the first changed one on
     /// are revisited.
     pub(super) fn sync_view(&mut self, cx: &mut Context<Self>) {
+        // Thinking shown or hidden since: every row derives again.
+        if self.list.set_thinking(super::thinking_view::shown(cx)) {
+            self.transcript.touch_all();
+        }
+        let thinking = self.list.thinking();
         let dirty = self.transcript.take_dirty();
         if let Some(dirty) = dirty {
             if dirty.reset {
@@ -287,7 +295,7 @@ impl SessionView {
             let (lo, len) = (
                 items[..from]
                     .iter()
-                    .rposition(|item| !steps::groupable(item) && assistant_visible(item))
+                    .rposition(|item| !steps::groupable(item) && assistant_visible(item, thinking))
                     .map_or(0, |ix| ix + 1),
                 items.len(),
             );
@@ -295,7 +303,10 @@ impl SessionView {
                 self.list.remeasure_items(changed);
             }
             self.request_images(from, dirty.reset, cx);
-            self.genui.set_root(&self.cwd, cx);
+            // A remote transcript's paths do not belong to this workspace.
+            if !self.is_remote() {
+                self.genui.set_root(&self.cwd, cx);
+            }
             self.genui
                 .sync(&self.transcript.items, from, dirty.reset, cx);
             let session = self.session_file();
@@ -308,6 +319,7 @@ impl SessionView {
             hero: self.hero_shown(),
             backend: match self.backend.status {
                 BackendStatus::Starting => 0,
+                BackendStatus::Ready(_) if self.reconnecting => 5,
                 BackendStatus::Ready(_) => 1,
                 BackendStatus::Failed(_) => 2,
                 BackendStatus::FolderMissing => 4,
@@ -450,6 +462,13 @@ impl SessionView {
             }
             entry.1.clone()
         };
+        // A remote answer names the host's paths, never this computer's.
+        let local_paths = |view: TextView| {
+            view.plugin(paths::AnswerPaths {
+                lookup: self.paths.clone(),
+                view: cx.entity().downgrade(),
+            })
+        };
         let mut column = v_flex().gap_2();
         match plan {
             gentle_core::markdown::MarkdownPlan::Segmented(segments)
@@ -492,15 +511,13 @@ impl SessionView {
                         source,
                     )
                     .selectable(true)
+                    .on_link_click(links::on_link_click(cx.entity().downgrade()))
                     .style(ui::prose_style())
                     .list_style(ui::prose_list_style())
                     .image_source(move |uri| {
                         diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
                     })
-                    .plugin(paths::AnswerPaths {
-                        lookup: self.paths.clone(),
-                        view: cx.entity().downgrade(),
-                    });
+                    .when(!self.is_remote(), local_paths);
                     column = if code {
                         if let Some(block) = block {
                             column.child(
@@ -652,16 +669,14 @@ impl SessionView {
                 column = column.child(
                     TextView::new(state)
                         .selectable(true)
+                        .on_link_click(links::on_link_click(cx.entity().downgrade()))
                         .style(ui::prose_style())
                         .list_style(ui::prose_list_style())
                         .code_block_actions(|block, _, cx| native_code_header(block, cx))
                         .image_source(move |uri| {
                             diagrams.image(uri).unwrap_or_else(|| uri.clone().into())
                         })
-                        .plugin(paths::AnswerPaths {
-                            lookup: self.paths.clone(),
-                            view: cx.entity().downgrade(),
-                        }),
+                        .when(!self.is_remote(), local_paths),
                 );
             }
         }
@@ -953,7 +968,7 @@ impl SessionView {
         };
         let mut ix = range.start;
         while ix < range.end {
-            let Some(run) = steps::step_run(items, ix) else {
+            let Some(run) = steps::step_run(items, ix, self.list.thinking()) else {
                 if self.list.set_group(ix, None) {
                     mark(ix..ix + 1);
                 }
@@ -1056,7 +1071,7 @@ impl SessionView {
                                 .child(language::text(cx, "session.view.hero_sign_in_body")),
                         )
                         .child(
-                            Button::new("hero-sign-in")
+                            ActionButton::new("hero-sign-in")
                                 .primary()
                                 .small()
                                 .icon(Icon::new(IconName::LogIn))
@@ -1078,11 +1093,20 @@ impl SessionView {
             language::text(cx, "session.view.try_again")
         };
         let (title, body): (String, String) = match &self.backend.status {
-            BackendStatus::Starting => {
-                let label = if self.backend.after_setup {
-                    language::text(cx, "session.view.starting_setup")
-                } else {
-                    language::text(cx, "session.view.starting")
+            BackendStatus::Starting | BackendStatus::Ready(_) => {
+                let label = match (&self.remote, &self.backend.status) {
+                    (Some(at), BackendStatus::Ready(_)) if self.reconnecting => {
+                        language::text(cx, "session.view.reconnecting")
+                            .replace("{}", &at.machine_name)
+                    }
+                    (None, BackendStatus::Ready(_)) if self.reconnecting => {
+                        language::text(cx, "session.view.reconnecting_server")
+                    }
+                    (_, BackendStatus::Ready(_)) => return None,
+                    _ if self.backend.after_setup => {
+                        language::text(cx, "session.view.starting_setup")
+                    }
+                    _ => language::text(cx, "session.view.starting"),
                 };
                 return Some(
                     h_flex()
@@ -1100,7 +1124,6 @@ impl SessionView {
                         .into_any_element(),
                 );
             }
-            BackendStatus::Ready(_) => return None,
             BackendStatus::FolderMissing => return Some(self.render_folder_missing(cx)),
             BackendStatus::Failed(error) => (
                 language::text(cx, "session.view.could_not_start"),
@@ -1162,7 +1185,6 @@ impl SessionView {
                 .child(
                     h_flex().child(folder_missing_action("backend-restart", |button| {
                         button
-                            .ghost()
                             .icon(Icon::new(IconName::RotateCw))
                             .label(restart)
                             .on_click(
@@ -1225,7 +1247,6 @@ impl SessionView {
                     .gap_2()
                     .child(folder_missing_action("folder-missing-close", |button| {
                         button
-                            .ghost()
                             .label(language::text(cx, "session.view.close_tab"))
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.emit(super::SessionEvent::CloseRequested)
@@ -1233,7 +1254,6 @@ impl SessionView {
                     }))
                     .child(folder_missing_action("folder-missing-retry", |button| {
                         button
-                            .ghost()
                             .icon(Icon::new(IconName::RotateCw))
                             .label(language::text(cx, "session.view.try_again"))
                             .on_click(
@@ -1319,6 +1339,8 @@ impl SessionView {
                 let settle = self.answer_settle(ix, *streaming);
                 let text_alpha = settle.map_or(1., |k| k * k * (3. - 2. * k));
                 let mut thinking_live = false;
+                // Hidden thinking takes no room; "Working…" shows meanwhile.
+                let show_thinking = self.list.thinking();
                 // The answer starts a step away from the thought before it,
                 // so the eye finds where to begin reading.
                 let mut after_thought = false;
@@ -1345,7 +1367,7 @@ impl SessionView {
                                 );
                             }
                         }
-                        Block::Thinking(text) if !text.trim().is_empty() => {
+                        Block::Thinking(text) if show_thinking && !text.trim().is_empty() => {
                             let live = *streaming && block_ix + 1 == blocks.len();
                             thinking_live |= live;
                             after_thought = true;
@@ -1505,6 +1527,7 @@ impl SessionView {
             .child(
                 h_flex()
                     .id(("thinking", key))
+                    .debug_selector(move || format!("thinking-{ix}-{block_ix}"))
                     .gap_1p5()
                     .cursor_pointer()
                     .text_size(rems(13. / 16.))
@@ -1672,7 +1695,7 @@ impl SessionView {
             .invisible()
             .group_hover("assistant", |s| s.visible())
             .child(
-                Button::new(("copy-answer", ix))
+                ActionButton::new(("copy-answer", ix))
                     .ghost()
                     .xsmall()
                     .text_color(ui::faint())
@@ -1709,7 +1732,7 @@ impl SessionView {
                 div()
                     .debug_selector(move || format!("copy-message-{ix}"))
                     .child(
-                        Button::new(("copy-message", ix))
+                        ActionButton::new(("copy-message", ix))
                             .ghost()
                             .xsmall()
                             .text_color(ui::faint())
@@ -2282,7 +2305,7 @@ impl SessionView {
     /// and a chevron (up when `open`). A click folds or unfolds the run.
     fn run_line(&self, start: usize, open: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let items = &self.transcript.items;
-        let run = steps::step_run(items, start).unwrap_or(start..start + 1);
+        let run = steps::step_run(items, start, self.list.thinking()).unwrap_or(start..start + 1);
         let took: Duration = (run.clone())
             .filter_map(|ix| match &items[ix] {
                 Item::Tool {
@@ -2293,20 +2316,23 @@ impl SessionView {
                 _ => None,
             })
             .sum();
-        let parts = steps::run_summary(items, run)
+        let parts: Vec<AnyElement> = steps::run_summary(items, run)
             .into_iter()
             .enumerate()
             .flat_map(|(n, (kind, count))| {
                 let icon = kind_icon(kind);
+                let label =
+                    language::text(cx, kind.label_key(count)).replace("{}", &count.to_string());
                 let separator =
                     (n > 0).then(|| div().text_color(ui::faint()).child("·").into_any_element());
                 separator.into_iter().chain([h_flex()
                     .gap_2()
                     .flex_shrink_0()
                     .child(Icon::new(icon).small().text_color(step_tone(icon)))
-                    .child(div().text_color(ui::muted()).child(kind.label(count)))
+                    .child(div().text_color(ui::muted()).child(label))
                     .into_any_element()])
-            });
+            })
+            .collect();
         h_flex()
             .id(("run", start))
             .w_full()
@@ -2384,9 +2410,10 @@ impl SessionView {
                     return div().into_any_element();
                 };
                 // A finished assistant message with nothing to show (it only
-                // announced tool calls) renders no row at all: no padding, no
-                // gap, and a run of steps flows across it.
-                if !assistant_visible(item) {
+                // announced tool calls, or only thought while thinking is
+                // hidden) renders no row at all: no padding, no gap, and a
+                // run of steps flows across it.
+                if !assistant_visible(item, self.list.thinking()) {
                     return div().into_any_element();
                 }
                 let element = match group {
@@ -2459,7 +2486,7 @@ impl SessionView {
         // open step is a card: it keeps a small gap from its neighbours so
         // two cards never touch.
         let tight = matches!(row, Row::Item(i)
-            if follows_step(&self.transcript.items, i));
+            if follows_step(&self.transcript.items, i, self.list.thinking()));
         let card_gap = match row {
             Row::Item(i) if tight => {
                 let items = &self.transcript.items;
@@ -2471,7 +2498,10 @@ impl SessionView {
                 let card_bottom = |ix: usize| {
                     !matches!(group(ix), Some(GroupRow::Summary | GroupRow::Hidden)) && open(ix)
                 };
-                let previous = items[..i].iter().rposition(assistant_visible);
+                let thinking = self.list.thinking();
+                let previous = items[..i]
+                    .iter()
+                    .rposition(|item| assistant_visible(item, thinking));
                 card_top || previous.is_some_and(card_bottom)
             }
             _ => false,
@@ -2483,7 +2513,9 @@ impl SessionView {
                 v_flex()
                     .w_full()
                     .min_w_0()
-                    .max_w(rems(760. / 16.))
+                    // The reading width, or the pane's (Configuration ›
+                    // Appearance › Conversation width).
+                    .when_some(super::chat_width::cap(760., cx), |d, max| d.max_w(max))
                     .map(|d| if narrow { d.px_3() } else { d.px_6() })
                     // The column's top padding before each row.
                     .when(!tight, |d| d.pt(rems(24. / 16.)))
@@ -2692,6 +2724,11 @@ impl Render for SessionView {
                 main.child(
                     h_flex()
                         .w_full()
+                        // A long dialog can shrink to the pane. Stretch the dock's
+                        // column to that height so only its scroll body yields.
+                        .when(!self.extension.dialogs.is_empty(), |d| {
+                            d.min_h_0().items_stretch()
+                        })
                         .justify_center()
                         .px(composer_gutter(narrow))
                         .when(dock, |d| {
@@ -2709,10 +2746,15 @@ impl Render for SessionView {
                                 .relative()
                                 .flex_1()
                                 .min_w_0()
-                                .max_w(rems(COMPOSER_MAX / 16.))
+                                .when_some(super::chat_width::cap(COMPOSER_MAX, cx), |d, max| {
+                                    d.max_w(max)
+                                })
                                 .gap_1p5()
                                 .when(todo_look == TodoStyle::Card && !surface_open, |d| {
                                     d.children(self.render_todo_card(cx))
+                                })
+                                .when(todo_look == TodoStyle::Board && !surface_open, |d| {
+                                    d.children(self.render_todo_board(rem_size, cx))
                                 })
                                 .children(self.render_path_menu(cx))
                                 .child(composer),
@@ -2761,6 +2803,7 @@ impl Render for SessionView {
                 d.children(self.render_todo_panel(rem_size, false, cx))
             })
             .children(self.genui.render_pinned(cx))
+            .children(self.render_link_menu())
     }
 }
 
@@ -3024,9 +3067,10 @@ enum StepRowStyle {
 /// Whether item `ix` renders a step row right after another step row: it
 /// is a step ([`step_open_by_default`]) and the first visible item before
 /// it is too — invisible assistant messages in between don't count (they
-/// render no row). Such rows drop their top padding; the padding stays
-/// before and after a run of steps.
-fn follows_step(items: &[Item], ix: usize) -> bool {
+/// render no row; with `thinking` hidden, nor do ones that only thought).
+/// Such rows drop their top padding; the padding stays before and after a
+/// run of steps.
+fn follows_step(items: &[Item], ix: usize, thinking: bool) -> bool {
     let is_step = |item: &Item| gentle_core::transcript::step_open_by_default(item).is_some();
     match items.get(ix) {
         Some(item) if is_step(item) => {}
@@ -3035,7 +3079,7 @@ fn follows_step(items: &[Item], ix: usize) -> bool {
     items[..ix]
         .iter()
         .rev()
-        .find(|item| assistant_visible(item))
+        .find(|item| assistant_visible(item, thinking))
         .is_some_and(is_step)
 }
 
@@ -3696,12 +3740,15 @@ fn number_badge(n: usize) -> Div {
 
 /// One action of the folder-missing card: a small button `style` finishes,
 /// whose label ends in an ellipsis in a narrow pane.
-fn folder_missing_action(id: &'static str, style: impl FnOnce(Button) -> Button) -> Div {
+fn folder_missing_action(
+    id: &'static str,
+    style: impl FnOnce(ActionButton) -> ActionButton,
+) -> Div {
     div()
         .debug_selector(move || id.into())
         .min_w_0()
         .flex_shrink(1.)
-        .child(style(Button::new(id).small()).min_w_0().flex_shrink(1.))
+        .child(style(ActionButton::new(id).small()))
 }
 
 fn notice_card(level: NoticeLevel, text: &str) -> Div {
@@ -3852,7 +3899,7 @@ fn code_block_header(block: &gpui_kit::base::text::CodeBlock, cx: &App) -> Div {
         )
         .child(
             div().debug_selector(|| "copy-code".into()).child(
-                Button::new("copy-code")
+                ActionButton::new("copy-code")
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::Copy))
@@ -4415,11 +4462,11 @@ mod tests {
         ];
         // The first step after text keeps its padding; the steps that follow
         // it (even across an invisible assistant message) sit close.
-        assert!(!follows_step(&items, 1));
-        assert!(follows_step(&items, 3));
-        assert!(follows_step(&items, 4));
+        assert!(!follows_step(&items, 1, true));
+        assert!(follows_step(&items, 3, true));
+        assert!(follows_step(&items, 4, true));
         // The run's end gets its padding back.
-        assert!(!follows_step(&items, 5));
+        assert!(!follows_step(&items, 5, true));
         // What you ran yourself is not a step row.
         let shell = vec![
             step("bash", ToolStatus::Done),
@@ -4430,7 +4477,7 @@ mod tests {
                 running: false,
             },
         ];
-        assert!(!follows_step(&shell, 1));
+        assert!(!follows_step(&shell, 1, true));
     }
 
     #[test]

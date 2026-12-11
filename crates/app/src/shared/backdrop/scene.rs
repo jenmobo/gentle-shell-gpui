@@ -21,14 +21,12 @@ pub const STRIDE: usize = 10;
 const FRAME_BUDGET: Duration = Duration::from_millis(250);
 /// Memory for the whole JS runtime.
 const MEMORY_LIMIT: usize = 64 << 20;
-/// The fastest a scene is computed while it moves: 24 fps, smooth for
-/// ambient motion at a fifth less work than 30.
-const FASTEST: Duration = Duration::from_millis(42);
 /// The slowest a heavy scene drops to: 8 fps.
 const SLOWEST: Duration = Duration::from_millis(125);
-/// The share of one core a scene's script may take; a heavier scene is
-/// computed less often instead of costing more.
-const CPU_SHARE: f64 = 0.08;
+/// How long before a frame is due its turn starts: the display shows a
+/// frame at its next refresh, so asking a little early lands on the refresh
+/// that is due instead of the one after it.
+const SLACK: Duration = Duration::from_millis(5);
 /// Failed frames in a row before the scene is given up.
 const MAX_FAILURES: u32 = 3;
 
@@ -44,30 +42,79 @@ pub struct Frame {
     pub size: (f32, f32),
 }
 
-/// What the window tells the scene and the scene leaves for the window.
+/// What a scene reads of the shown conversation as `g.app` (`kit.js`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AppState {
+    /// The share of the context window in use, 0–1.
+    pub context: Option<f64>,
+    pub tokens: Option<u64>,
+    pub window: Option<u64>,
+    /// A compaction is running.
+    pub compacting: bool,
+    /// One more each time a compaction finishes.
+    pub compactions: u64,
+}
+
+/// The latest frame, and whether the window has yet to show it.
 #[derive(Default)]
+struct Latest {
+    frame: Option<Arc<Frame>>,
+    fresh: bool,
+}
+
+/// What the window tells the scene and the scene leaves for the window.
 struct Shared {
-    frame: Mutex<Option<Arc<Frame>>>,
+    latest: Mutex<Latest>,
+    /// When the window last showed a new frame.
+    shown: Mutex<Instant>,
     /// The window's size in logical pixels, as `f32` bits.
     width: AtomicU64,
     height: AtomicU64,
     /// Time moves (window focused, motion allowed, speed above 0).
     moving: AtomicBool,
+    /// The shown conversation, and whether the scene has yet to see it.
+    app: Mutex<AppState>,
+    app_changed: AtomicBool,
     /// The scene's thread should end.
     stop: AtomicBool,
-    /// Milliseconds between frames, as the scene's cost allows.
+    /// Microseconds between frames, as the scene's cost and pace allow.
     interval: AtomicU64,
-    /// The least milliseconds between frames the person allows (Calm).
-    floor: AtomicU64,
+    /// How often the person lets scenes draw.
+    pace: Mutex<Pace>,
     /// Turns of the scene's loop, so tests can see it rest.
     #[cfg(test)]
     turns: AtomicU64,
 }
 
-/// How long to wait between frames of a scene that takes `cost` each, at
-/// least `floor`.
-pub(super) fn pace(cost: Duration, floor: Duration) -> Duration {
-    cost.div_f64(CPU_SHARE).clamp(FASTEST, SLOWEST).max(floor)
+impl Shared {
+    fn size(&self) -> (f32, f32) {
+        (
+            f64::from_bits(self.width.load(Ordering::Relaxed)) as f32,
+            f64::from_bits(self.height.load(Ordering::Relaxed)) as f32,
+        )
+    }
+
+    /// The least time between frames shown: the pace, less the slack that
+    /// catches the display's refresh.
+    fn gap(&self) -> Duration {
+        Duration::from_micros(self.interval.load(Ordering::Relaxed)).saturating_sub(SLACK)
+    }
+}
+
+/// How often a scene may draw: at most once a `period`, its script taking
+/// at most `share` of one core. A heavier scene draws less often instead
+/// of costing more.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pace {
+    pub period: Duration,
+    pub share: f64,
+}
+
+/// How long a frame shows when the scene's frames take `cost` each, at
+/// `limit`'s pace.
+pub(super) fn pace(cost: Duration, limit: Pace) -> Duration {
+    cost.div_f64(limit.share)
+        .clamp(limit.period, SLOWEST.max(limit.period))
 }
 
 /// A running scene. Dropping it ends its thread.
@@ -75,6 +122,8 @@ pub struct Scene {
     shared: Arc<Shared>,
     /// The scene's thread, which rests until something it reads changes.
     thread: Option<std::thread::Thread>,
+    /// A new frame is ready; closed once the thread ends.
+    ready: async_channel::Receiver<()>,
 }
 
 /// What a scene needs besides its code.
@@ -100,15 +149,29 @@ pub struct Setup {
 }
 
 impl Scene {
-    pub fn start(setup: Setup) -> Self {
-        let shared = Arc::new(Shared::default());
+    pub fn start(setup: Setup, limit: Pace) -> Self {
+        let shared = Arc::new(Shared {
+            latest: Mutex::default(),
+            shown: Mutex::new(Instant::now()),
+            width: AtomicU64::default(),
+            height: AtomicU64::default(),
+            moving: AtomicBool::default(),
+            app: Mutex::default(),
+            app_changed: AtomicBool::default(),
+            stop: AtomicBool::default(),
+            interval: AtomicU64::default(),
+            pace: Mutex::new(limit),
+            #[cfg(test)]
+            turns: AtomicU64::default(),
+        });
         let worker = shared.clone();
         let theme = setup.theme.clone();
+        let (tell, ready) = async_channel::bounded(1);
         let spawned = std::thread::Builder::new()
             .name("theme-scene".into())
             .spawn(move || {
                 let theme = setup.theme.clone();
-                if let Err(err) = run(&worker, setup) {
+                if let Err(err) = run(&worker, setup, &tell) {
                     super::report(&theme, Some(err));
                 }
             });
@@ -119,7 +182,11 @@ impl Scene {
                 None
             }
         };
-        Self { shared, thread }
+        Self {
+            shared,
+            thread,
+            ready,
+        }
     }
 
     /// Wakes the scene's thread to look at what changed. A wake that comes
@@ -130,9 +197,24 @@ impl Scene {
         }
     }
 
-    /// The latest frame, if any.
+    /// The latest frame, if any. The first call after a new frame, once the
+    /// pace allows, counts as showing it: a moving scene starts its next
+    /// frame then. A window that redraws sooner for its own reasons shows
+    /// the frame early but doesn't hurry the next one, so the scene never
+    /// draws faster than its pace.
     pub fn frame(&self) -> Option<Arc<Frame>> {
-        self.shared.frame.lock().unwrap().clone()
+        let mut latest = self.shared.latest.lock().unwrap();
+        if latest.fresh {
+            let mut shown = self.shared.shown.lock().unwrap();
+            if shown.elapsed() >= self.shared.gap() {
+                latest.fresh = false;
+                *shown = Instant::now();
+                if self.shared.moving.load(Ordering::Relaxed) {
+                    self.wake();
+                }
+            }
+        }
+        latest.frame.clone()
     }
 
     pub fn set_size(&self, width: f32, height: f32) {
@@ -152,19 +234,44 @@ impl Scene {
         }
     }
 
-    /// Never compute frames more often than every `floor`.
-    pub fn set_floor(&self, floor: Duration) {
-        self.shared
-            .floor
-            .store(floor.as_millis() as u64, Ordering::Relaxed);
+    /// What the scene reads of the shown conversation; a change draws a
+    /// still scene again.
+    pub fn set_app(&self, app: AppState) {
+        let mut seen = self.shared.app.lock().unwrap();
+        if *seen != app {
+            *seen = app;
+            self.shared.app_changed.store(true, Ordering::Relaxed);
+            self.wake();
+        }
     }
 
-    /// How often the window should show a new frame.
-    pub fn interval(&self) -> Duration {
-        match self.shared.interval.load(Ordering::Relaxed) {
-            0 => FASTEST,
-            ms => Duration::from_millis(ms),
+    /// Draw no more often than `limit` allows.
+    pub fn set_pace(&self, limit: Pace) {
+        *self.shared.pace.lock().unwrap() = limit;
+    }
+
+    /// What tells the window when to show the scene's next frame.
+    pub fn ready(&self) -> Ready {
+        Ready {
+            shared: self.shared.clone(),
+            ready: self.ready.clone(),
         }
+    }
+}
+
+/// Tells the window when to show a scene's next frame.
+pub struct Ready {
+    shared: Arc<Shared>,
+    ready: async_channel::Receiver<()>,
+}
+
+impl Ready {
+    /// Waits for a new frame, then says how much longer to hold it so
+    /// frames show at the scene's pace; `None` once the scene has ended.
+    pub async fn next(&self) -> Option<Duration> {
+        self.ready.recv().await.ok()?;
+        let since = self.shared.shown.lock().unwrap().elapsed();
+        Some(self.shared.gap().saturating_sub(since))
     }
 }
 
@@ -249,6 +356,24 @@ impl Engine {
         );
     }
 
+    /// Hands the scene what it reads of the conversation (`g.app`).
+    pub fn set_app(&self, app: AppState) -> Result<(), String> {
+        self.arm(FRAME_BUDGET);
+        self.context.with(|ctx| {
+            let api: Object = ctx.globals().get("__api").map_err(|e| e.to_string())?;
+            let set_app: Function = api.get("setApp").map_err(|e| e.to_string())?;
+            set_app
+                .call::<_, ()>((
+                    app.context,
+                    app.tokens.map(|t| t as f64),
+                    app.window.map(|w| w as f64),
+                    app.compacting,
+                    app.compactions as f64,
+                ))
+                .map_err(|e| js_error(&ctx, e))
+        })
+    }
+
     /// The commands and path points for a `size` window at scene time `time`,
     /// with the theme's image at `image` (`[x, y, w, h]`), if it has one.
     pub fn frame(
@@ -287,7 +412,7 @@ impl Engine {
     }
 }
 
-fn run(shared: &Shared, setup: Setup) -> Result<(), String> {
+fn run(shared: &Shared, setup: Setup, ready: &async_channel::Sender<()>) -> Result<(), String> {
     let engine = Engine::new(&setup.code, &setup.colors, setup.cell)?;
     let mut effects = setup.effects.as_ref().and_then(|(image, effects)| {
         let picture = super::effects::Picture::decode(&image.bytes, setup.blur)?;
@@ -303,17 +428,18 @@ fn run(shared: &Shared, setup: Setup) -> Result<(), String> {
         #[cfg(test)]
         shared.turns.fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
-        let size = (
-            f64::from_bits(shared.width.load(Ordering::Relaxed)) as f32,
-            f64::from_bits(shared.height.load(Ordering::Relaxed)) as f32,
-        );
+        let size = shared.size();
         let moving = shared.moving.load(Ordering::Relaxed);
         let elapsed = last.elapsed().min(Duration::from_millis(250));
         last = Instant::now();
+        let app_changed = shared.app_changed.swap(false, Ordering::Relaxed);
+        if app_changed {
+            engine.set_app(*shared.app.lock().unwrap())?;
+        }
         // Held still: draw once per size, then rest until the window changes
-        // the size, the motion or stops the scene (each wakes this thread;
-        // the check runs again after any wake).
-        if size.0 < 1. || size.1 < 1. || (!moving && drawn == Some(size)) {
+        // the size, the motion or the conversation, or stops the scene (each
+        // wakes this thread; the check runs again after any wake).
+        if size.0 < 1. || size.1 < 1. || (!moving && !app_changed && drawn == Some(size)) {
             std::thread::park();
             // Scene time doesn't run while it rests.
             last = Instant::now();
@@ -344,13 +470,18 @@ fn run(shared: &Shared, setup: Setup) -> Result<(), String> {
                     .as_mut()
                     .map(|e| e.render(time, shown))
                     .unwrap_or_default();
-                *shared.frame.lock().unwrap() = Some(Arc::new(Frame {
-                    commands,
-                    points,
-                    image,
-                    patches,
-                    size,
-                }));
+                *shared.latest.lock().unwrap() = Latest {
+                    frame: Some(Arc::new(Frame {
+                        commands,
+                        points,
+                        image,
+                        patches,
+                        size,
+                    })),
+                    fresh: true,
+                };
+                // Full: the window has yet to fetch the one it was told of.
+                let _ = ready.try_send(());
             }
             Err(err) => {
                 failures += 1;
@@ -365,13 +496,25 @@ fn run(shared: &Shared, setup: Setup) -> Result<(), String> {
         } else {
             (cost * 7 + spent) / 8
         };
-        let floor = Duration::from_millis(shared.floor.load(Ordering::Relaxed));
-        let interval = pace(cost, floor);
+        let interval = pace(cost, *shared.pace.lock().unwrap());
         shared
             .interval
-            .store(interval.as_millis() as u64, Ordering::Relaxed);
-        if let Some(rest) = interval.checked_sub(spent) {
+            .store(interval.as_micros() as u64, Ordering::Relaxed);
+        // The next frame starts no sooner than the pace allows, less the
+        // slack the window keeps to catch the display's refresh...
+        if let Some(rest) = interval.saturating_sub(SLACK).checked_sub(spent) {
             std::thread::sleep(rest);
+        }
+        // ...and only once this one is on screen: a frame nobody sees is
+        // wasted work, and starting right after the window shows one keeps
+        // scene time in step with the display. A new size, holding still
+        // or the end stop the wait (each wakes this thread).
+        while shared.moving.load(Ordering::Relaxed)
+            && !shared.stop.load(Ordering::Relaxed)
+            && shared.size() == size
+            && shared.latest.lock().unwrap().fresh
+        {
+            std::thread::park();
         }
     }
     Ok(())
@@ -439,6 +582,39 @@ mod tests {
         assert_eq!(
             text,
             "undefined,undefined,undefined,undefined,undefined".replace(' ', "")
+        );
+    }
+
+    #[test]
+    fn a_scene_reads_the_conversation_as_g_app() {
+        let probe = "SCENES.x = { draw(g) { g.text(0, 0, JSON.stringify(g.app), '#fff') } }";
+        let engine = Engine::new(probe, COLORS, 22.).unwrap();
+        let text = |engine: &Engine| -> String {
+            let (commands, _) = engine.frame((100., 100.), 0., None).unwrap();
+            commands
+                .as_chunks::<STRIDE>()
+                .0
+                .iter()
+                .filter_map(|c| char::from_u32(c[4] as u32))
+                .collect()
+        };
+        // Until the window says otherwise (and always in previews).
+        assert_eq!(
+            text(&engine),
+            r#"{"context":null,"tokens":null,"window":null,"compacting":false,"compactions":0}"#
+        );
+        engine
+            .set_app(AppState {
+                context: Some(0.25),
+                tokens: Some(50_000),
+                window: Some(200_000),
+                compacting: true,
+                compactions: 2,
+            })
+            .unwrap();
+        assert_eq!(
+            text(&engine),
+            r#"{"context":0.25,"tokens":50000,"window":200000,"compacting":true,"compactions":2}"#
         );
     }
 
@@ -528,18 +704,31 @@ mod tests {
         }
     }
 
+    /// A scene drawing one small rect, as fast as `limit` lets it; one
+    /// pixel wider per finished compaction.
+    fn small_scene(limit: Pace) -> Scene {
+        Scene::start(
+            Setup {
+                theme: "scene-rest-test".into(),
+                code: "SCENES.x = { draw(g) { g.rect(0, 0, 1 + g.app.compactions, 1, '#fff') } }"
+                    .into(),
+                cell: 22.,
+                speed: 1.,
+                colors: COLORS.into(),
+                image: None,
+                effects: None,
+                blur: 0.,
+            },
+            limit,
+        )
+    }
+
     /// A still scene that has drawn its frame for `size` and come to rest:
     /// the drawing turn's pause is at most `SLOWEST`.
     fn rested_scene(size: (f32, f32)) -> Scene {
-        let scene = Scene::start(Setup {
-            theme: "scene-rest-test".into(),
-            code: "SCENES.x = { draw(g) { g.rect(0, 0, 1, 1, '#fff') } }".into(),
-            cell: 22.,
-            speed: 1.,
-            colors: COLORS.into(),
-            image: None,
-            effects: None,
-            blur: 0.,
+        let scene = small_scene(Pace {
+            period: Duration::from_millis(42),
+            share: 0.08,
         });
         scene.set_moving(false);
         scene.set_size(size.0, size.1);
@@ -560,6 +749,34 @@ mod tests {
     }
 
     #[test]
+    fn a_moving_scene_draws_its_next_frame_once_the_window_shows_one() {
+        let scene = small_scene(Pace {
+            period: Duration::from_millis(1),
+            share: 1.,
+        });
+        scene.set_size(300., 200.);
+        scene.set_moving(true);
+        let fresh = || scene.shared.latest.lock().unwrap().fresh;
+        wait_until("a frame is ready", fresh);
+        // Unshown, the frame holds the scene: it computes nothing more.
+        std::thread::sleep(Duration::from_millis(100));
+        let turns = scene.shared.turns.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(scene.shared.turns.load(Ordering::Relaxed), turns);
+        // Shown, it lets the scene draw the next one (which may already be
+        // fresh again by the time this thread looks).
+        let shown = scene.frame().unwrap();
+        wait_until("the next frame", || {
+            let latest = scene.shared.latest.lock().unwrap();
+            latest.fresh
+                && latest
+                    .frame
+                    .as_ref()
+                    .is_some_and(|f| !Arc::ptr_eq(f, &shown))
+        });
+    }
+
+    #[test]
     fn a_still_drawn_scene_does_not_wake_its_thread() {
         let scene = rested_scene((300., 200.));
         let before = scene.shared.turns.load(Ordering::Relaxed);
@@ -567,6 +784,7 @@ mod tests {
         for _ in 0..20 {
             scene.set_size(300., 200.);
             scene.set_moving(false);
+            scene.set_app(AppState::default());
             std::thread::sleep(Duration::from_millis(100));
         }
         let turns = scene.shared.turns.load(Ordering::Relaxed) - before;
@@ -581,6 +799,18 @@ mod tests {
         scene.set_size(640., 480.);
         wait_until("a frame for the new size", || {
             scene.frame().is_some_and(|f| f.size == (640., 480.))
+        });
+    }
+
+    #[test]
+    fn a_still_scene_draws_again_when_the_conversation_changes() {
+        let scene = rested_scene((300., 200.));
+        scene.set_app(AppState {
+            compactions: 3,
+            ..AppState::default()
+        });
+        wait_until("a frame that sees the change", || {
+            scene.frame().is_some_and(|f| f.commands[3] == 4.)
         });
     }
 

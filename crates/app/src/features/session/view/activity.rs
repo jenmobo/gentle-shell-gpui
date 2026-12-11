@@ -1,6 +1,7 @@
 //! The activity line over the composer: turn timer, phase, current tool and
 //! the session's status chips (widgets, usage, helpers, jobs, rate limits).
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::popover::{Popover, PopoverState};
@@ -27,9 +28,13 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // The task panel lists the helpers and jobs: their chips step aside.
-        let panel = self.todo_style_now(rem_size, cx) == gentle_core::todo_view::TodoStyle::Panel
-            && self.todo_panel_has_content();
+        // The task panel and the board list the helpers and jobs: their
+        // chips step aside.
+        let panel = match self.todo_style_now(rem_size, cx) {
+            gentle_core::todo_view::TodoStyle::Panel => self.todo_panel_has_content(),
+            gentle_core::todo_view::TodoStyle::Board => self.genui.expanded().is_none(),
+            _ => false,
+        };
         let busy = self.busy();
         let waiting = self.live.pending.as_ref().filter(|p| !p.started);
         let since = self.turn_since();
@@ -178,7 +183,8 @@ impl SessionView {
         let jobs = if panel {
             None
         } else {
-            self.render_jobs_chip(composer_width(width, rem_size), jobs_open.clone(), cx)
+            let max = super::super::chat_width::cap(super::COMPOSER_MAX, cx);
+            self.render_jobs_chip(composer_width(width, rem_size, max), jobs_open.clone(), cx)
         };
         // A chip gone with its jobs (or into the task panel) leaves no card
         // to reopen by itself.
@@ -677,8 +683,7 @@ impl SessionView {
             .footer_action(Box::new(move |_window, cx| {
                 h_flex()
                     .child(
-                        Button::new("helpers-open-agents")
-                            .ghost()
+                        ActionButton::new("helpers-open-agents")
                             .xsmall()
                             .icon(Icon::new(IconName::Users))
                             .label(ui::with_action_keys(
@@ -779,6 +784,7 @@ impl SessionView {
         Some(
             h_flex()
                 .id("review-changes")
+                .debug_selector(|| "review-changes".into())
                 .flex_none()
                 // The box of an xsmall ghost button, as its neighbours.
                 .h_5()
@@ -1094,9 +1100,9 @@ fn chip_button(
     color: Hsla,
     label: SharedString,
     mono: bool,
-) -> Button {
+) -> ActionButton {
     let selector = format!("{id}-chip");
-    Button::new(SharedString::from(selector.clone()))
+    ActionButton::new(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
         .ghost()
         .xsmall()
@@ -1265,16 +1271,17 @@ pub(super) fn chip_popover(
                 .track_scroll(&scroll)
                 .gap_1p5()
                 .children(rows.into_iter().enumerate().map(|(ix, row)| {
-                    let Some(click) = row_click.clone() else {
+                    let Some((keys, click)) = keys.as_ref() else {
                         return row;
                     };
+                    let click = click.clone();
                     div()
                         .id((SharedString::from(format!("{id}-row")), ix))
                         .px_1()
                         .py_0p5()
                         .rounded(px(ui::ISLAND_ROW))
                         .cursor_pointer()
-                        .hover(|d| d.bg(ui::surface_hover()))
+                        .on_hover(keys.hover(ix))
                         .when(cursor == Some(ix), |d| d.bg(ui::surface_hover()))
                         .on_click(cx.listener(move |state: &mut PopoverState, _, window, cx| {
                             state.dismiss(window, cx);

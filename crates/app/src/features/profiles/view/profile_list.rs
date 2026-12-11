@@ -2,17 +2,18 @@
 //! the Claude account Gentle Shell binds it to, the name entry and the New,
 //! Duplicate, Rename and Delete buttons.
 
+use crate::shared::button::ActionButton;
 use gentle_core::profiles::PinRead;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::features::profiles::{Leave, NameMode, ProfilesView};
 use crate::shared::language;
 use crate::shared::ui;
+use crate::shared::ui::ScrollArea as _;
 
 impl ProfilesView {
     pub(super) fn render_profile_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -45,7 +46,7 @@ impl ProfilesView {
                             .child(count.to_string()),
                     )
                     .child(
-                        Button::new("profile-import")
+                        ActionButton::new("profile-import")
                             .xsmall()
                             .ghost()
                             .icon(Icon::new(IconName::Download))
@@ -54,7 +55,7 @@ impl ProfilesView {
                             .on_click(cx.listener(|this, _, _, cx| this.import_profile(cx))),
                     )
                     .child(
-                        Button::new("profile-export")
+                        ActionButton::new("profile-export")
                             .xsmall()
                             .ghost()
                             .icon(Icon::new(IconName::Upload))
@@ -68,7 +69,7 @@ impl ProfilesView {
                     .id("profiles-list")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .scroll_y()
                     .px_2()
                     .pb_2()
                     .child(
@@ -265,7 +266,7 @@ impl ProfilesView {
                                     h_flex()
                                         .gap_1()
                                         .child(
-                                            Button::new("name-ok")
+                                            ActionButton::new("name-ok")
                                                 .small()
                                                 .outline()
                                                 .icon(Icon::new(IconName::Check))
@@ -276,9 +277,8 @@ impl ProfilesView {
                                                 })),
                                         )
                                         .child(
-                                            Button::new("name-cancel")
+                                            ActionButton::new("name-cancel")
                                                 .small()
-                                                .ghost()
                                                 .label(language::text(cx, "profiles.cancel"))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.name_mode = None;
@@ -293,9 +293,8 @@ impl ProfilesView {
                             .gap_1()
                             .flex_wrap()
                             .child(
-                                Button::new("profile-new")
+                                ActionButton::new("profile-new")
                                     .small()
-                                    .ghost()
                                     .icon(Icon::new(IconName::Plus))
                                     .label(language::text(cx, "profiles.list.new"))
                                     .disabled(self.busy)
@@ -305,7 +304,7 @@ impl ProfilesView {
                             )
                             .child(div().flex_1())
                             .child(
-                                Button::new("profile-duplicate")
+                                ActionButton::new("profile-duplicate")
                                     .small()
                                     .ghost()
                                     .icon(Icon::new(IconName::Copy))
@@ -316,7 +315,7 @@ impl ProfilesView {
                                     })),
                             )
                             .child(
-                                Button::new("profile-rename")
+                                ActionButton::new("profile-rename")
                                     .small()
                                     .ghost()
                                     .icon(Icon::new(IconName::Replace))
@@ -327,7 +326,7 @@ impl ProfilesView {
                                     })),
                             )
                             .child(
-                                Button::new("profile-delete")
+                                ActionButton::new("profile-delete")
                                     .small()
                                     .ghost()
                                     .icon(Icon::new(IconName::Trash))

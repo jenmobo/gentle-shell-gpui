@@ -4,7 +4,7 @@
 //!
 //! This module holds the serialized model; `store` reads and writes the file.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
@@ -20,7 +20,7 @@ pub use presentation::{LayoutPreset, LayoutProfile, LayoutProfiles, LayoutTool, 
 #[cfg(test)]
 mod tests;
 
-pub use gentle_core::workspaces::unique_name;
+pub use gentle_core::workspaces::{TabStamps, unique_name};
 pub use store::{load, save};
 
 /// One pane as saved: enough to build it again.
@@ -38,6 +38,10 @@ pub struct SavedPane {
     /// shown on its tab until the pane is built again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The session of this machine's server an agent pane ran in: the
+    /// pane follows it again when it still runs there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -49,6 +53,9 @@ pub struct SavedTab {
     /// Index of the focused pane among the layout's leaves.
     #[serde(default)]
     pub focused: usize,
+    /// When it was opened and last active, for the tab order.
+    #[serde(default, skip_serializing_if = "TabStamps::is_unset")]
+    pub stamps: TabStamps,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -411,6 +418,33 @@ pub fn find_root<'a>(
     roots
         .map(|root| root_key(root.clone()))
         .position(|root| root == folder)
+}
+
+/// `state` without the folders older builds saved inside gentle-ai's managed
+/// install (`install`): before #199 the first tab opened where the Windows
+/// shortcut started the app, inside the install, whose `home` stands in for
+/// the profile there, so such a root never was a workspace and the installer
+/// replaces it anyway. Every workspace root and pane folder there comes back
+/// at `neutral`, and the recent folders there go. A folder that is merely
+/// missing elsewhere is kept, to report itself missing. `ignore_case`: the
+/// file system doesn't tell `Install` from `install` apart.
+fn heal_installed_roots(state: &mut SavedState, install: &Path, neutral: &Path, ignore_case: bool) {
+    let install = install.to_string_lossy();
+    let inside =
+        |path: &Path| gentle_core::paths::within(&path.to_string_lossy(), &install, ignore_case);
+    for space in &mut state.workspaces {
+        if inside(&space.root) {
+            space.root = neutral.to_path_buf();
+        }
+        for tab in &mut space.tabs {
+            tab.layout.for_each_leaf_mut(&mut |pane| {
+                if inside(&pane.cwd) {
+                    pane.cwd = neutral.to_path_buf();
+                }
+            });
+        }
+    }
+    state.recent_folders.retain(|folder| !inside(folder));
 }
 
 pub fn now() -> u64 {

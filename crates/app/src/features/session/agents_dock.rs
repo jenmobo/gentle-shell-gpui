@@ -1,9 +1,9 @@
 //! The session's side of the docked Agents panel (`features::agents_dock`):
 //! its helpers as a narrow list, and one helper's activity with a way back.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -11,6 +11,7 @@ use super::SessionView;
 use super::agents::{Helper, empty_state, now_ms, status_color};
 use crate::shared::language;
 use crate::shared::ui;
+use crate::shared::ui::ScrollArea as _;
 
 impl SessionView {
     /// The docked panel's body: the helper it shows (back to the list), or
@@ -36,7 +37,7 @@ impl SessionView {
             .debug_selector(|| "agents-dock-list".into())
             .size_full()
             .min_h_0()
-            .overflow_y_scroll()
+            .scroll_y()
             .p_2()
             .gap_0p5()
             .children(helpers.iter().map(|helper| {
@@ -98,7 +99,7 @@ impl SessionView {
                     .min_w_0()
                     .gap_2()
                     .child(
-                        Button::new("agents-dock-back")
+                        ActionButton::new("agents-dock-back")
                             .debug_selector(|| "agents-dock-back".into())
                             .ghost()
                             .xsmall()
@@ -164,7 +165,7 @@ impl SessionView {
                     .id("agents-dock-thread")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .scroll_y()
                     .px_2()
                     .pb_2()
                     .child(body),

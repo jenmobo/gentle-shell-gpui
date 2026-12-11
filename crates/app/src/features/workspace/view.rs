@@ -4,6 +4,7 @@ use super::badge::{Mark, workspace_avatar};
 use super::menu::WorkspaceMenuSource;
 use super::tab_panel::TabMenu;
 use super::*;
+use crate::shared::button::ActionButton;
 use crate::shared::language;
 use gpui_kit::component::Selectable as _;
 
@@ -59,10 +60,13 @@ impl Workspace {
             .unwrap_or_default()
     }
 
-    /// The shown workspace's chip; none while no workspace is open.
-    pub(super) fn render_workspace_chip(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let space = self.space()?;
-        let name = space.name.clone();
+    /// The workspace and machine selector stays available with no workspace open.
+    pub(super) fn render_workspace_chip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let space = self.space();
+        let name = space.map_or_else(
+            || language::text(cx, "workspace.chip.empty"),
+            |space| space.name.clone(),
+        );
         // Agents in the other workspaces: a dot here, details in the switcher.
         let elsewhere = self.elsewhere_activity();
         let (tip, dot) = if elsewhere.needs_you > 0 {
@@ -78,38 +82,43 @@ impl Workspace {
         } else {
             (language::text(cx, "workspace.chip.switch"), None)
         };
-        let tip = ui::with_action_keys(&tip, &OpenWorkspaces, None, cx);
-        Some(
-            h_flex()
-                .id("workspace-chip")
-                .h(rems(TITLE_ITEM / 16.))
-                .pl(rems(5. / 16.))
-                .pr(rems(6. / 16.))
-                .gap(rems(7. / 16.))
-                .flex_none()
-                // Same shape and hover as a tab, with a lighter backing than the
-                // active tab's: it labels the workspace (as in Tern) without
-                // competing with it, and stays readable over a see-through
-                // window or a busy backdrop.
-                .rounded(rems(8. / 16.))
-                .border_1()
-                .border_color(ui::border().opacity(0.6))
-                .bg(ui::popover_bg().opacity(0.55))
-                .text_size(rems(12.5 / 16.))
-                .cursor_pointer()
-                .hover(|s| s.bg(ui::popover_bg().opacity(0.8)))
-                .when(!self.popups_open(), |chip| {
-                    chip.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                })
-                // Keep clicks on the chip from turning into window drags: `occlude`
-                // hides the title bar's drag area from Windows' hit test, and
-                // stopping the mouse-down keeps TitleBar from starting a move.
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                    this.open_workspace_selector(event.position(), window, cx)
-                }))
-                .on_mouse_down(
+        let tip = if space.is_some() {
+            ui::with_action_keys(&tip, &OpenWorkspaces, None, cx)
+        } else {
+            name.clone().into()
+        };
+        h_flex()
+            .id("workspace-chip")
+            .debug_selector(|| "workspace-chip".into())
+            .h(rems(TITLE_ITEM / 16.))
+            .pl(rems(5. / 16.))
+            .pr(rems(6. / 16.))
+            .gap(rems(7. / 16.))
+            .flex_none()
+            // Same shape and hover as a tab, with a lighter backing than the
+            // active tab's: it labels the workspace (as in Tern) without
+            // competing with it, and stays readable over a see-through
+            // window or a busy backdrop.
+            .rounded(rems(8. / 16.))
+            .border_1()
+            .border_color(ui::border().opacity(0.6))
+            .bg(ui::popover_bg().opacity(0.55))
+            .text_size(rems(12.5 / 16.))
+            .cursor_pointer()
+            .hover(|s| s.bg(ui::popover_bg().opacity(0.8)))
+            .when(!self.popups_open(), |chip| {
+                chip.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
+            // Keep clicks on the chip from turning into window drags: `occlude`
+            // hides the title bar's drag area from Windows' hit test, and
+            // stopping the mouse-down keeps TitleBar from starting a move.
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                this.open_workspace_selector(event.position(), window, cx)
+            }))
+            .when_some(space, |chip, space| {
+                chip.on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
@@ -123,41 +132,46 @@ impl Workspace {
                     }),
                 )
                 .child(workspace_avatar(&Mark::of(space)))
-                .map(|chip| {
-                    if self.renaming_workspace(self.current, WorkspaceMenuSource::Chip) {
-                        chip.child(
-                            div()
-                                .w(rems(160. / 16.))
-                                .child(self.workspace_rename_input(cx)),
-                        )
-                    } else {
-                        chip.child(
-                            div()
-                                .max_w(rems(160. / 16.))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ui::fg())
-                                .child(name),
-                        )
-                    }
-                })
-                .when_some(dot, |d, color| {
-                    d.child(
+            })
+            .when(space.is_none(), |chip| {
+                chip.child(Icon::new(IconName::Folder).xsmall().text_color(ui::muted()))
+            })
+            .map(|chip| {
+                if space.is_some()
+                    && self.renaming_workspace(self.current, WorkspaceMenuSource::Chip)
+                {
+                    chip.child(
                         div()
-                            .size(rems(6. / 16.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(color),
+                            .w(rems(160. / 16.))
+                            .child(self.workspace_rename_input(cx)),
                     )
-                })
-                .child(
-                    Icon::new(IconName::ChevronDown)
-                        .xsmall()
-                        .text_color(ui::faint()),
-                ),
-        )
+                } else {
+                    chip.child(
+                        div()
+                            .max_w(rems(160. / 16.))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ui::fg())
+                            .child(name),
+                    )
+                }
+            })
+            .when_some(dot, |d, color| {
+                d.child(
+                    div()
+                        .size(rems(6. / 16.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(color),
+                )
+            })
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .xsmall()
+                    .text_color(ui::faint()),
+            )
     }
 
     pub(super) fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -165,220 +179,263 @@ impl Workspace {
             .space()
             .map_or((&[][..], 0), |space| (&space.tabs[..], space.active));
         let weak = cx.entity().downgrade();
+        // Drawn in the chosen order; `i` stays the tab's own position, which
+        // clicks, drops and closing act on.
+        let order = self.tab_display_order(self.current, cx);
+        let strip = h_flex()
+            .id("horizontal-tab-scroll")
+            .track_scroll(&self.tab_list.strip)
+            .gap(px(2.))
+            .min_w_0()
+            .overflow_x_scroll()
+            .children(
+                order
+                    .into_iter()
+                    .filter_map(|i| tabs.get(i).map(|tab| (i, tab)))
+                    .map(|(i, tab)| {
+                        let active = i == shown;
+                        let running = self.tab_running(tab);
+                        let needs_you = tab
+                            .leaves()
+                            .iter()
+                            .any(|id| self.panes.get(id).is_some_and(|pane| pane.needs_you));
+                        let focused = tab.focused();
+                        let saved = tab.state.saved_focused();
+                        let kind = match (&focused, &saved) {
+                            (Some(id), _) => self.panes.get(id).map(|p| p.item.kind),
+                            (None, Some(saved)) => Some(saved.kind),
+                            _ => None,
+                        }
+                        .unwrap_or(PaneKind::Agent);
+                        let count = tab.state.len();
+                        let title = match (&focused, &saved) {
+                            (Some(id), _) => self.pane_title(*id),
+                            (None, Some(saved)) => sidebars::saved_title(saved, cx),
+                            _ => SharedString::default(),
+                        };
+                        let icon_color = if active { ui::petal() } else { ui::faint() };
+                        let is_tab_selected = self.is_tab_selected(self.current, tab.id);
+                        let drag = TabDrag {
+                            tab: tab.id,
+                            title: title.clone(),
+                        };
+                        let tab_menu = TabMenu {
+                            space: self.current,
+                            id: tab.id,
+                            can_rename: kind == PaneKind::Agent && tab.is_built(),
+                            pinned: tab.pinned,
+                            can_up: false,
+                            can_down: false,
+                            compact: true,
+                            on_server: self.tab_runs_on_server(tab, cx),
+                        };
+                        let item = h_flex()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .id(("tab", tab.id))
+                            .group("tab")
+                            .child(self.track_tab_row(tab.id, sidebars::TabListKind::Strip))
+                            .when(active, |d| d.child(self.reveal_strip_tab()))
+                            .h(rems(TITLE_ITEM / 16.))
+                            .pl(rems(10. / 16.))
+                            .pr(rems(4. / 16.))
+                            .gap(rems(7. / 16.))
+                            .rounded(rems(8. / 16.))
+                            .text_size(rems(12.5 / 16.))
+                            .cursor_pointer()
+                            .relative()
+                            // The fill marks the active tab, like Tern; the petal icon
+                            // carries the accent. The fill is the opaque popover layer
+                            // with a hairline, so it reads over a see-through window
+                            // and a busy backdrop alike; every tab keeps the border's
+                            // width so none shifts when another is picked. A selected
+                            // tab, the active one included, is ringed in petal.
+                            .border_1()
+                            .when(active, |this| {
+                                this.bg(ui::popover_bg().opacity(0.92))
+                                    .border_color(ui::border())
+                                    .shadow_sm()
+                                    .text_color(ui::fg())
+                            })
+                            .when(!active && is_tab_selected, |this| {
+                                this.bg(ui::raised()).text_color(ui::fg())
+                            })
+                            .when(!active && !is_tab_selected, |this| {
+                                this.border_color(gpui_kit::transparent_black())
+                                    .text_color(ui::muted())
+                                    .hover(|s| {
+                                        s.bg(ui::surface_hover().opacity(0.6)).text_color(ui::fg())
+                                    })
+                            })
+                            .when(is_tab_selected, |this| {
+                                this.border_color(ui::petal().opacity(0.45))
+                            })
+                            // Keep clicks on tabs from turning into window drags (see the
+                            // workspace chip).
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_tab_menu(tab_menu, event.position, window, cx);
+                                }),
+                            )
+                            // A double-click on an agent tab renames its session.
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                let visible = this.drawn_tab_ids(cx);
+                                this.on_tab_click(i, event, Some(visible), window, cx);
+                            }))
+                            // Drag a tab onto another to put it there.
+                            .on_drag(drag, |drag, _, _, cx| {
+                                cx.new(|_| DragChip(drag.title.clone()))
+                            })
+                            .drag_over::<TabDrag>(|style, _, _, _| {
+                                style.bg(ui::petal().opacity(0.18))
+                            })
+                            .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                                this.move_tab(drag.tab, i, cx)
+                            }))
+                            .drag_over::<PaneDrag>(|style, _, _, _| {
+                                style.bg(ui::petal().opacity(0.18))
+                            })
+                            .on_drop(cx.listener(move |this, drag: &PaneDrag, window, cx| {
+                                this.drop_pane_on_tab_list(drag.pane, i, window, cx)
+                            }))
+                            .child(
+                                div()
+                                    .size(rems(14. / 16.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(if running {
+                                        ui::pulse(
+                                            div()
+                                                .size(rems(7. / 16.))
+                                                .rounded_full()
+                                                .bg(ui::accent()),
+                                        )
+                                        .into_any_element()
+                                    } else if kind == PaneKind::Agent {
+                                        div()
+                                            .text_size(rems(13. / 16.))
+                                            .line_height(relative(1.))
+                                            .text_color(icon_color)
+                                            .child("❀")
+                                            .into_any_element()
+                                    } else {
+                                        Icon::new(kind.icon())
+                                            .small()
+                                            .text_color(icon_color)
+                                            .into_any_element()
+                                    }),
+                            )
+                            .child(
+                                match self.renaming.as_ref().filter(|r| Some(r.pane) == focused) {
+                                    Some(rename) => div()
+                                        .w(rems(160. / 16.))
+                                        .h(rems(20. / 16.))
+                                        .px_1()
+                                        .flex()
+                                        .items_center()
+                                        .rounded(rems(5. / 16.))
+                                        .bg(ui::well())
+                                        // Clicks in the field edit it rather than the tab.
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_action(cx.listener(Self::cancel_tab_rename))
+                                        .child(Input::new(&rename.input).appearance(false).xsmall())
+                                        .into_any_element(),
+                                    None => {
+                                        let title = title.clone();
+                                        div()
+                                            .id(("tab-title", tab.id))
+                                            .min_w_0()
+                                            .max_w(rems(180. / 16.))
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                                            .when(!self.popups_open(), |d| {
+                                                let title = title.clone();
+                                                d.tooltip(move |window, cx| {
+                                                    Tooltip::new(title.clone()).build(window, cx)
+                                                })
+                                            })
+                                            .child(title)
+                                            .into_any_element()
+                                    }
+                                },
+                            )
+                            .when_some(
+                                crate::features::session::todo_style::tab_progress(cx)
+                                    .then(|| self.tab_todo(tab))
+                                    .flatten(),
+                                |d, brief| {
+                                    d.child(tab_todo_ring(("tab-todo", tab.id), &brief, 14.))
+                                },
+                            )
+                            .when(count > 1, |d| {
+                                d.child(
+                                    div()
+                                        .h(rems(1.))
+                                        .min_w(rems(1.))
+                                        .px(rems(4. / 16.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(rems(5. / 16.))
+                                        .bg(ui::surface_hover().opacity(0.7))
+                                        .text_size(rems(10. / 16.))
+                                        .line_height(relative(1.))
+                                        .text_color(ui::muted())
+                                        .child(count.to_string()),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(("close-tab", tab.id))
+                                    .size(rems(18. / 16.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(rems(5. / 16.))
+                                    .text_color(ui::faint())
+                                    .invisible()
+                                    .group_hover("tab", |s| s.visible())
+                                    .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.close_tab(i, window, cx);
+                                    }))
+                                    .child(Icon::new(IconName::X).xsmall()),
+                            )
+                            .when(running && !needs_you, |d| {
+                                d.child(ui::tab_work_orbit(rems(8. / 16.), cx.reduce_motion()))
+                            });
+                        // Tabs keep a readable width (long titles end in …) and the
+                        // strip scrolls sideways when they don't all fit, so every tab
+                        // stays reachable and the title bar's buttons keep their place.
+                        ui::appear(
+                            ("tab-in", tab.id),
+                            div().flex().flex_none().max_w_full().child(
+                                div()
+                                    .flex()
+                                    .min_w_0()
+                                    .max_w(rems(TAB_MAX_WIDTH / 16.))
+                                    .child(item),
+                            ),
+                        )
+                    }),
+            );
         h_flex()
             .id("horizontal-tab-strip")
             .gap(px(2.))
+            .flex_1()
             .min_w_0()
-            .children(tabs.iter().enumerate().map(|(i, tab)| {
-                let active = i == shown;
-                let running = self.tab_running(tab);
-                let needs_you = tab
-                    .leaves()
-                    .iter()
-                    .any(|id| self.panes.get(id).is_some_and(|pane| pane.needs_you));
-                let focused = tab.focused();
-                let saved = tab.state.saved_focused();
-                let kind = match (&focused, &saved) {
-                    (Some(id), _) => self.panes.get(id).map(|p| p.item.kind),
-                    (None, Some(saved)) => Some(saved.kind),
-                    _ => None,
-                }
-                .unwrap_or(PaneKind::Agent);
-                let count = tab.state.len();
-                let title = match (&focused, &saved) {
-                    (Some(id), _) => self.pane_title(*id),
-                    (None, Some(saved)) => sidebars::saved_title(saved, cx),
-                    _ => SharedString::default(),
-                };
-                let icon_color = if active { ui::petal() } else { ui::faint() };
-                let is_tab_selected = self.is_tab_selected(self.current, tab.id);
-                let drag = TabDrag {
-                    tab: tab.id,
-                    title: title.clone(),
-                };
-                let tab_menu = TabMenu {
-                    space: self.current,
-                    id: tab.id,
-                    can_rename: kind == PaneKind::Agent && tab.is_built(),
-                    pinned: tab.pinned,
-                    can_up: false,
-                    can_down: false,
-                    compact: true,
-                };
-                let item = h_flex()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .id(("tab", tab.id))
-                    .group("tab")
-                    .h(rems(TITLE_ITEM / 16.))
-                    .pl(rems(10. / 16.))
-                    .pr(rems(4. / 16.))
-                    .gap(rems(7. / 16.))
-                    .rounded(rems(8. / 16.))
-                    .text_size(rems(12.5 / 16.))
-                    .cursor_pointer()
-                    .relative()
-                    // The fill marks the active tab, like Tern; the petal icon
-                    // carries the accent. The fill is the opaque popover layer
-                    // with a hairline, so it reads over a see-through window
-                    // and a busy backdrop alike; every tab keeps the border's
-                    // width so none shifts when another is picked. A selected
-                    // tab, the active one included, is ringed in petal.
-                    .border_1()
-                    .when(active, |this| {
-                        this.bg(ui::popover_bg().opacity(0.92))
-                            .border_color(ui::border())
-                            .shadow_sm()
-                            .text_color(ui::fg())
-                    })
-                    .when(!active && is_tab_selected, |this| {
-                        this.bg(ui::raised()).text_color(ui::fg())
-                    })
-                    .when(!active && !is_tab_selected, |this| {
-                        this.border_color(gpui_kit::transparent_black())
-                            .text_color(ui::muted())
-                            .hover(|s| s.bg(ui::surface_hover().opacity(0.6)).text_color(ui::fg()))
-                    })
-                    .when(is_tab_selected, |this| {
-                        this.border_color(ui::petal().opacity(0.45))
-                    })
-                    // Keep clicks on tabs from turning into window drags (see the
-                    // workspace chip).
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.open_tab_menu(tab_menu, event.position, window, cx);
-                        }),
-                    )
-                    // A double-click on an agent tab renames its session.
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        this.on_tab_click(i, event, None, window, cx);
-                    }))
-                    // Drag a tab onto another to put it there.
-                    .on_drag(drag, |drag, _, _, cx| {
-                        cx.new(|_| DragChip(drag.title.clone()))
-                    })
-                    .drag_over::<TabDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
-                    .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-                        this.move_tab(drag.tab, i, cx)
-                    }))
-                    .drag_over::<PaneDrag>(|style, _, _, _| style.bg(ui::petal().opacity(0.18)))
-                    .on_drop(cx.listener(move |this, drag: &PaneDrag, window, cx| {
-                        this.drop_pane_on_tab_list(drag.pane, i, window, cx)
-                    }))
-                    .child(
-                        div()
-                            .size(rems(14. / 16.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(if running {
-                                ui::pulse(
-                                    div().size(rems(7. / 16.)).rounded_full().bg(ui::accent()),
-                                )
-                                .into_any_element()
-                            } else if kind == PaneKind::Agent {
-                                div()
-                                    .text_size(rems(13. / 16.))
-                                    .line_height(relative(1.))
-                                    .text_color(icon_color)
-                                    .child("❀")
-                                    .into_any_element()
-                            } else {
-                                Icon::new(kind.icon())
-                                    .small()
-                                    .text_color(icon_color)
-                                    .into_any_element()
-                            }),
-                    )
-                    .child(
-                        match self.renaming.as_ref().filter(|r| Some(r.pane) == focused) {
-                            Some(rename) => div()
-                                .w(rems(160. / 16.))
-                                .h(rems(20. / 16.))
-                                .px_1()
-                                .flex()
-                                .items_center()
-                                .rounded(rems(5. / 16.))
-                                .bg(ui::well())
-                                // Clicks in the field edit it rather than the tab.
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_action(cx.listener(Self::cancel_tab_rename))
-                                .child(Input::new(&rename.input).appearance(false).xsmall())
-                                .into_any_element(),
-                            None => {
-                                let title = title.clone();
-                                div()
-                                    .id(("tab-title", tab.id))
-                                    .min_w_0()
-                                    .max_w(rems(180. / 16.))
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .when(active, |d| d.font_weight(FontWeight::MEDIUM))
-                                    .when(!self.popups_open(), |d| {
-                                        let title = title.clone();
-                                        d.tooltip(move |window, cx| {
-                                            Tooltip::new(title.clone()).build(window, cx)
-                                        })
-                                    })
-                                    .child(title)
-                                    .into_any_element()
-                            }
-                        },
-                    )
-                    .when_some(
-                        crate::features::session::todo_style::tab_progress(cx)
-                            .then(|| self.tab_todo(tab))
-                            .flatten(),
-                        |d, brief| d.child(tab_todo_ring(("tab-todo", tab.id), &brief, 14.)),
-                    )
-                    .when(count > 1, |d| {
-                        d.child(
-                            div()
-                                .h(rems(1.))
-                                .min_w(rems(1.))
-                                .px(rems(4. / 16.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(rems(5. / 16.))
-                                .bg(ui::surface_hover().opacity(0.7))
-                                .text_size(rems(10. / 16.))
-                                .line_height(relative(1.))
-                                .text_color(ui::muted())
-                                .child(count.to_string()),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(("close-tab", tab.id))
-                            .size(rems(18. / 16.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(rems(5. / 16.))
-                            .text_color(ui::faint())
-                            .invisible()
-                            .group_hover("tab", |s| s.visible())
-                            .hover(|s| s.bg(ui::surface_hover()).text_color(ui::fg()))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.close_tab(i, window, cx);
-                            }))
-                            .child(Icon::new(IconName::X).xsmall()),
-                    )
-                    .when(running && !needs_you, |d| {
-                        d.child(ui::tab_work_orbit(rems(8. / 16.), cx.reduce_motion()))
-                    });
-                // Tabs shrink (titles end in …) so the title bar's buttons
-                // keep their place in a narrow window.
-                ui::appear(("tab-in", tab.id), div().flex().min_w_0().child(item))
-            }))
+            .child(strip)
             .child(
                 div()
                     .flex_none()
@@ -433,6 +490,7 @@ impl Workspace {
     pub(super) fn render_layout_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.entity().downgrade();
         let split = self.tab().is_some_and(|tab| tab.state.len() > 1);
+        let zoomed = self.tab().and_then(|tab| tab.state.zoomed_pane()).is_some();
         let target: SharedString = self
             .focused_pane()
             .map(|id| self.pane_title(id))
@@ -551,6 +609,31 @@ impl Workspace {
                         let menu = if split {
                             menu.separator()
                                 .item(entry(
+                                    if zoomed {
+                                        IconName::Minimize2
+                                    } else {
+                                        IconName::Maximize2
+                                    },
+                                    language::text(
+                                        cx,
+                                        if zoomed {
+                                            "workspace.layout.restore_split"
+                                        } else {
+                                            "workspace.layout.zoom"
+                                        },
+                                    ),
+                                    language::text(
+                                        cx,
+                                        if zoomed {
+                                            "workspace.layout.restore_split_why"
+                                        } else {
+                                            "workspace.layout.zoom_why"
+                                        },
+                                    ),
+                                    ui::action_keys(&TogglePaneZoom, None, cx),
+                                    Workspace::toggle_pane_zoom,
+                                ))
+                                .item(entry(
                                     IconName::ExternalLink,
                                     language::text(cx, "workspace.layout.move_to_tab"),
                                     language::text(cx, "workspace.layout.move_to_tab_why"),
@@ -639,8 +722,7 @@ impl Workspace {
                                 language::text(cx, "workspace.screens.memory_why"),
                                 None,
                                 |this, window, cx| {
-                                    let cwd = this.active_cwd(cx);
-                                    this.open_memory(cwd, Default::default(), window, cx)
+                                    this.open_memory(None, Default::default(), window, cx)
                                 },
                             ))
                             .item(entry(
@@ -793,10 +875,19 @@ impl Workspace {
             return div().into_any_element();
         };
         let tiled = tab.state.len() > 1;
-        let focused = tiled && tab.focused() == Some(id);
+        // Pane mode's selection on a card takes the highlight.
+        let focused = tiled && tab.focused() == Some(id) && self.pane_mode_card(cx).is_none();
         let title = pane.title.clone();
         let body = div()
             .id(("pane", id))
+            .debug_selector(move || {
+                if focused {
+                    "workspace-focused-pane"
+                } else {
+                    "workspace-sibling-pane"
+                }
+                .into()
+            })
             .relative()
             .flex()
             .flex_col()
@@ -815,7 +906,14 @@ impl Workspace {
                 crate::shared::panel_borders::edge(cx)
             })
             .overflow_hidden()
-            .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
+            .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                if let Some(pane) = this
+                    .panes
+                    .get(&id)
+                    .filter(|p| p.item.kind == PaneKind::Browser)
+                {
+                    pane.item.focus.focus(window, cx);
+                }
                 if let Some(tab) = this.tab_mut()
                     && tab.focused() != Some(id)
                     && tab.state.contains(&id)
@@ -944,7 +1042,9 @@ impl Workspace {
                 .flex()
                 .size_full()
                 .child(body)
-                .when(tiled, |d| d.child(grip)),
+                .when(tiled && tab.state.zoomed_pane().is_none(), |d| {
+                    d.child(grip)
+                }),
         )
         .into_any_element()
     }
@@ -953,6 +1053,9 @@ impl Workspace {
         match self.tab() {
             Some(tab) => match tab.built_tree() {
                 Some(tree) => {
+                    if let Some(id) = tab.state.zoomed_pane() {
+                        return self.render_pane(tab, id, window, cx);
+                    }
                     let mut path = Vec::new();
                     self.render_tree(tab, tree, &mut path, window, cx)
                 }
@@ -969,7 +1072,7 @@ impl Workspace {
                 .text_color(ui::muted())
                 .child(language::text(cx, "workspace.empty.no_workspace"))
                 .child(
-                    Button::new("empty-open-folder")
+                    ActionButton::new("empty-open-folder")
                         .primary()
                         .small()
                         .icon(Icon::new(IconName::FolderOpen))
@@ -988,7 +1091,7 @@ impl Workspace {
                 .text_color(ui::muted())
                 .child(language::text(cx, "workspace.empty.no_agents"))
                 .child(
-                    Button::new("empty-new-tab")
+                    ActionButton::new("empty-new-tab")
                         .primary()
                         .small()
                         .icon(Icon::new(IconName::Plus))
@@ -1004,10 +1107,12 @@ impl Workspace {
 
 /// Height of the title bar's pills, tabs and buttons.
 pub(super) const TITLE_ITEM: f32 = 28.;
+/// Widest a horizontal tab grows (at 100%); longer titles end in …
+const TAB_MAX_WIDTH: f32 = 200.;
 
 /// A quiet square icon button for the title bar.
-pub(super) fn title_button(id: &'static str, icon: IconName) -> Button {
-    Button::new(id).ghost().xsmall().icon(Icon::new(icon))
+pub(super) fn title_button(id: &'static str, icon: IconName) -> ActionButton {
+    ActionButton::new(id).ghost().xsmall().icon(Icon::new(icon))
 }
 
 /// The new-tab menu (Agent, Terminal, Canvas, Tower), shared by the title
@@ -1189,7 +1294,10 @@ pub(super) mod tests {
                         current: 0,
                         panes: HashMap::new(),
                         next_id: 0,
+                        tab_stamps: HashMap::new(),
+                        last_stamp: 0,
                         overlay: None,
+                        floating_terminal: None,
                         web_shown: Default::default(),
                         sidebar: None,
                         sidebar_cwd: None,
@@ -1214,6 +1322,7 @@ pub(super) mod tests {
                         tabs_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                         files_sidebar_width: gentle_core::workspaces::SIDEBAR_DEFAULT_WIDTH,
                         badge_picker: None,
+                        bots: Default::default(),
                         open_menu: None,
                         workspace_rename: None,
                         tab_selection: None,
@@ -1238,6 +1347,8 @@ pub(super) mod tests {
                         pane_mode: false,
                         pane_mode_focus: cx.focus_handle(),
                         leader: None,
+                        selected_machine: None,
+                        tab_remote_roots: HashMap::new(),
                         which_key: None,
                         tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                         closed: Vec::new(),
@@ -1254,6 +1365,140 @@ pub(super) mod tests {
             workspace,
             gpui_kit::VisualTestContext::from_window(window_handle, cx),
         )
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn review_changes_opens_from_the_composer_during_a_turn(cx: &mut TestAppContext) {
+        use crate::features::git::{self, Folder};
+        use crate::features::session::InertTestBackend;
+        use gpui_kit::{Modifiers, VisualTestContext, px, size};
+        use std::time::{Duration, Instant};
+
+        if isolated(
+            "features::workspace::view::tests::review_changes_opens_from_the_composer_during_a_turn",
+        ) {
+            return;
+        }
+        // The isolated workspace's PATH contains only fixtures. Supply Git
+        // without enabling login profiles or exposing other launchers.
+        std::os::unix::fs::symlink("/usr/bin/git", std::env::temp_dir().join("git")).unwrap();
+        let repo = crate::TestDir::new();
+        let root = Folder::here(dunce::canonicalize(&repo.0).unwrap());
+        let git = |args: &[&str]| {
+            let mut command = vec!["-c", "core.hooksPath=.git/hooks"];
+            command.extend_from_slice(args);
+            git::run(&root, &command).unwrap()
+        };
+        git(&["init", "-q", "-b", "main", "--template="]);
+        for path in ["a.rs", "b.rs", "c.rs"] {
+            std::fs::write(root.join(path), "fn before() {}\n").unwrap();
+        }
+        git(&["add", "--", "a.rs", "b.rs", "c.rs"]);
+        git(&[
+            "-c",
+            "user.name=Review test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Initial files",
+        ]);
+
+        let script = r#"
+for path in a.rs b.rs c.rs; do printf 'fn after() {}\n' > "$path"; done
+printf '%s\n' '{"type":"agent_start"}' \
+    '{"type":"tool_execution_start","toolCallId":"edit","toolName":"write","args":{"path":"a.rs"}}' \
+    '{"type":"tool_execution_end","toolCallId":"edit"}'
+exec /bin/cat >/dev/null
+"#;
+        let spec = pi_rpc::LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            cwd: root.to_path_buf(),
+            env: Vec::new(),
+            launcher: "/bin/sh".into(),
+            bundled: None,
+        };
+        cx.executor().allow_parking();
+        let (workspace, mut cx) = workspace_window(cx);
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        let session = cx.update(|window, cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(InertTestBackend(Default::default()));
+            window.activate_window();
+            workspace.update(cx, |ws, cx| {
+                ws.open_tab(PaneKind::Agent, root.to_path_buf(), None, None, window, cx);
+                assert!(ws.overlay.is_none());
+                ws.active_session().expect("local agent tab")
+            })
+        });
+        session.update_in(&mut cx, |view, window, cx| {
+            view.start_stand_in(&spec, window, cx)
+        });
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                _ = window.draw(cx);
+            });
+        };
+        // The stand-in's JSONL and resulting Git read arrive asynchronously.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let at = loop {
+            draw(&mut cx);
+            if let Some(chip) = cx.debug_bounds("review-changes") {
+                break chip.center();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "dirty repository's Review changes chip did not appear"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(session.read_with(&cx, |view, _| view.is_running()));
+        cx.simulate_click(at, Modifiers::none());
+        draw(&mut cx);
+        let review = workspace.read_with(&cx, |ws, _| match &ws.overlay {
+            Some((super::super::Overlay::Review(view), _)) => view.clone(),
+            _ => panic!("the composer click should open the review overlay"),
+        });
+        let shown = |cx: &VisualTestContext, path: &str| {
+            review.read_with(cx, |review, _| {
+                assert_eq!(review.shown_diff(), Some(root.join(path).as_path()));
+            });
+        };
+        shown(&cx, "a.rs");
+        let c = cx.debug_bounds("change-Unstaged-c.rs").expect("c.rs row");
+        cx.simulate_click(c.center(), Modifiers::none());
+        draw(&mut cx);
+        shown(&cx, "c.rs");
+
+        let a = cx.debug_bounds("change-Unstaged-a.rs").expect("a.rs row");
+        cx.simulate_mouse_move(a.center(), None, Modifiers::none());
+        draw(&mut cx);
+        assert!(cx.debug_bounds("change-Unstaged-a.rs-actions").is_some());
+        assert!(cx.debug_bounds("change-Unstaged-b.rs-actions").is_none());
+
+        // A refresh moves another row under the motionless pointer and
+        // changes the count, but must keep the selected file's diff.
+        git(&["add", "--", "a.rs"]);
+        std::fs::write(root.join("d.rs"), "fn added() {}\n").unwrap();
+        cx.executor().advance_clock(Duration::from_secs(3));
+        draw(&mut cx);
+        draw(&mut cx);
+        assert!(cx.debug_bounds("change-Staged-a.rs").is_some());
+        assert!(cx.debug_bounds("change-Untracked-d.rs").is_some());
+        assert!(cx.debug_bounds("change-Unstaged-b.rs-actions").is_some());
+        shown(&cx, "c.rs");
+
+        let b = cx.debug_bounds("change-Unstaged-b.rs").expect("b.rs row");
+        cx.simulate_click(b.center(), Modifiers::none());
+        draw(&mut cx);
+        shown(&cx, "b.rs");
+        assert!(session.read_with(&cx, |view, _| view.is_running()));
+        assert!(session.read_with(&cx, |view, _| view.shutdown_backend()));
     }
 
     /// The workspace's own root focus handle keeps the window-level
@@ -1307,12 +1552,14 @@ pub(super) mod tests {
                     id: 1,
                     pinned: false,
                     state: TabState::Unbuilt(SavedTab {
+                        stamps: Default::default(),
                         layout: PaneTree::Leaf(SavedPane {
                             kind: PaneKind::Terminal,
                             cwd: std::env::temp_dir(),
                             path: None,
                             session: None,
                             title: None,
+                            served: None,
                         }),
                         pinned: false,
                         focused: 0,
@@ -1354,21 +1601,17 @@ pub(super) mod tests {
 
     // Each interaction runs in its own process: SessionView reads its homes and
     // starts a launcher, neither of which may point at the user's installation.
-    fn isolated(name: &str) -> bool {
+    pub(crate) fn isolated(name: &str) -> bool {
+        isolated_with_shell(name, false)
+    }
+
+    pub(crate) fn isolated_with_shell(name: &str, interactive: bool) -> bool {
         const MARKER: &str = "GPUI_LAYOUT_MENU_TEST_CHILD";
         if std::env::var(MARKER).ok().as_deref() == Some(name) {
             return false;
         }
-        let leaf = name.rsplit("::").next().unwrap();
-        let root = std::env::temp_dir().join(format!("gpui-menu-{}-{leaf}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(root.clone());
+        let scratch = crate::TestDir::new();
+        let root = &scratch.0;
         let launcher = root.join(if cfg!(windows) {
             "launcher.cmd"
         } else {
@@ -1389,6 +1632,15 @@ pub(super) mod tests {
             std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        let mut shell = launcher.clone();
+        if interactive {
+            // No personal profiles; all executable fixtures belong to this temp root.
+            // Name the final binary for ShellIdle's process-identity check.
+            shell = root.join("bash");
+            std::fs::write(&shell, "#!/bin/sh\nunset ENV BASH_ENV\nexport INPUTRC=/dev/null HISTFILE=/dev/null\nexec /bin/bash --noprofile --norc -i\n").unwrap();
+            std::fs::set_permissions(&shell, std::fs::metadata(&launcher).unwrap().permissions())
+                .unwrap();
+        }
         command.arg(name).arg("--exact").arg("--nocapture");
         for key in [
             "HOME",
@@ -1409,17 +1661,348 @@ pub(super) mod tests {
         command
             .env("GENTLE_SHELL_CONFIG", root.join("config.json"))
             .env("GENTLE_SHELL_BIN", &launcher)
-            .env("SHELL", &launcher)
-            .env("PATH", &root)
-            .env("TEMP", &root)
-            .env("TMP", &root)
-            .env("TMPDIR", &root)
+            .env("SHELL", &shell)
+            .env("PATH", root)
+            .env("TEMP", root)
+            .env("TMP", root)
+            .env("TMPDIR", root)
             .env("GENTLE_SHELL_ARGS", "")
             .env(MARKER, name)
-            .current_dir(&root);
+            .current_dir(root);
         let status = command.status().expect("run isolated menu test");
         assert!(status.success(), "isolated menu test failed: {status}");
         true
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn floating_terminal_retries_a_failed_shell(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+        if isolated_with_shell(
+            "features::workspace::view::tests::floating_terminal_retries_a_failed_shell",
+            true,
+        ) {
+            return;
+        }
+        let shell = std::env::temp_dir().join("bash"); // fixture, never the user's shell
+        let permissions = std::fs::metadata(&shell).unwrap().permissions();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o600)).unwrap();
+        cx.executor().allow_parking();
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            crate::app::bind_keys(cx);
+            ws.update(cx, |ws, cx| ws.focus_active(window, cx));
+            let _ = window.draw(cx);
+        });
+        let toggle = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.simulate_keystrokes("ctrl-`");
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        toggle(&mut cx);
+        assert!(cx.debug_bounds("terminal-spawn-error").is_some());
+        std::fs::set_permissions(&shell, permissions).unwrap();
+        toggle(&mut cx);
+        assert!(cx.debug_bounds("floating-terminal").is_none());
+        toggle(&mut cx);
+        assert!(cx.debug_bounds("floating-terminal").is_some());
+        assert!(
+            cx.debug_bounds("terminal-spawn-error").is_none(),
+            "reopened the failed view"
+        );
+        cx.simulate_input("printf ready > \"$TMPDIR/retried-shell\"");
+        cx.simulate_keystrokes("enter");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::fs::read_to_string(std::env::temp_dir().join("retried-shell"))
+            .as_deref()
+            .ok()
+            != Some("ready")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retry did not run the command"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn floating_terminal_keeps_the_shell_and_underlying_screen(cx: &mut TestAppContext) {
+        if isolated_with_shell(
+            "features::workspace::view::tests::floating_terminal_keeps_the_shell_and_underlying_screen",
+            true,
+        ) {
+            return;
+        }
+        cx.executor().allow_parking();
+        let (ws, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            crate::app::bind_keys(cx);
+            ws.update(cx, |ws, cx| ws.open_docs(window, cx));
+            let _ = window.draw(cx);
+        });
+        let origin = cx.update(|window, cx| window.focused(cx).unwrap());
+        assert!(cx.debug_bounds("floating-terminal").is_none());
+        cx.simulate_keystrokes("ctrl-`");
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert!(
+            cx.debug_bounds("floating-terminal").is_some(),
+            "toggle opens the PTY"
+        );
+        let shell_focus = cx.update(|window, cx| window.focused(cx).unwrap());
+        assert_ne!(shell_focus, origin);
+        // Escape belongs to the shell. Submit that line separately so its
+        // escape byte cannot prefix the next shell command.
+        cx.simulate_keystrokes("escape enter");
+        cx.simulate_input("cd / && printf ");
+        cx.simulate_keystrokes("ctrl-`");
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(origin.is_focused(window));
+            assert!(matches!(
+                ws.read(cx).overlay,
+                Some((super::super::Overlay::Docs(_), _))
+            ));
+        });
+        assert!(cx.debug_bounds("floating-terminal").is_none());
+        cx.simulate_keystrokes("ctrl-`");
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert!(
+                shell_focus.is_focused(window),
+                "same terminal, not a second view"
+            );
+        });
+        let marker = std::env::temp_dir().join("floating-result");
+        cx.simulate_input(&format!("'%s' \"$PWD\" > '{}'", marker.display()));
+        cx.simulate_keystrokes("enter");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::fs::read_to_string(&marker).as_deref().ok() != Some("/") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shell did not complete the retained input"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        cx.simulate_input("exit");
+        cx.simulate_keystrokes("enter");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while cx.debug_bounds("floating-terminal").is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shell exit did not dismiss the view"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        cx.update(|window, cx| {
+            assert!(origin.is_focused(window));
+            assert_eq!(ws.read(cx).spaces.len(), 2);
+            assert!(ws.read(cx).spaces.iter().all(|space| space.tabs.is_empty()));
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn floating_terminal_gsd_lookup_in_local_shells(cx: &mut TestAppContext) {
+        if isolated_with_shell(
+            "features::workspace::view::tests::floating_terminal_gsd_lookup_in_local_shells",
+            true,
+        ) {
+            return;
+        }
+        crate::platform::shims::install();
+        cx.executor().allow_parking();
+        let (ws, mut cx) = workspace_window(cx);
+        let root = std::env::temp_dir();
+        cx.update(|window, cx| {
+            crate::app::integration::register(cx);
+            crate::app::bind_keys(cx);
+            ws.update(cx, |ws, cx| {
+                ws.open_tab(PaneKind::Terminal, root.clone(), None, None, window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        let data =
+            std::path::PathBuf::from(std::env::var_os("GENTLE_SHELL_GPUI_DATA_DIR").unwrap());
+        assert!(!data.join("toolchain/bin/gsd").exists());
+        for (marker, expected) in [
+            ("ordinary", data.join("terminal/bin/gsd")),
+            ("floating", root.join("gsd")),
+        ] {
+            if marker == "floating" {
+                std::fs::copy(root.join("launcher"), &expected).unwrap();
+                cx.simulate_keystrokes("ctrl-`");
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+                assert!(cx.debug_bounds("floating-terminal").is_some());
+            }
+            cx.simulate_input(&format!("command -v gsd > \"$TMPDIR/{marker}\""));
+            cx.simulate_keystrokes("enter");
+            wait_for_shell_output(marker, &format!("{}\n", expected.display()));
+            if marker == "ordinary" {
+                let bin = root.join("user-bin");
+                std::fs::create_dir(&bin).unwrap();
+                let foreign = bin.join("gsd");
+                std::fs::write(
+                    &foreign,
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$TMPDIR/foreign-args\"\n",
+                )
+                .unwrap();
+                std::fs::set_permissions(
+                    &foreign,
+                    std::fs::metadata(&expected).unwrap().permissions(),
+                )
+                .unwrap();
+                std::fs::write(
+                    root.join("profile"),
+                    "export PATH=\"$PATH:$TMPDIR/user-bin\"\n",
+                )
+                .unwrap();
+                cx.simulate_input(". \"$TMPDIR/profile\"; hash -r; gsd t; printf '%s' \"$?\" > \"$TMPDIR/gsd-status\"");
+                cx.simulate_keystrokes("enter");
+                wait_for_shell_output("gsd-status", "0");
+                assert_eq!(
+                    std::fs::read_to_string(root.join("foreign-args")).unwrap(),
+                    "t\n"
+                );
+                cx.run_until_parked();
+                ws.read_with(&cx, |ws, _| {
+                    assert_eq!(
+                        ws.spaces
+                            .iter()
+                            .map(|space| space.tabs.len())
+                            .sum::<usize>(),
+                        1
+                    );
+                });
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_shell_output(marker: &str, expected: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let actual = std::fs::read_to_string(std::env::temp_dir().join(marker));
+            if actual.as_deref().ok() == Some(expected) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{marker}: expected {expected:?}, got {actual:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn floating_terminal_preserves_backend_panes_and_protects_hidden_jobs(cx: &mut TestAppContext) {
+        if isolated_with_shell(
+            "features::workspace::view::tests::floating_terminal_preserves_backend_panes_and_protects_hidden_jobs",
+            true,
+        ) {
+            return;
+        }
+        // A harmless local stand-in for a workspace backend; no remote process.
+        crate::features::backend::save(&gentle_core::backend::Backend::Command {
+            prefix: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf %s \"$PATH\" > \"$TMPDIR/pane-backend\"".into(),
+            ],
+        })
+        .unwrap();
+        cx.executor().allow_parking();
+        let (ws, mut cx) = workspace_window(cx);
+        let _pane = cx.update(|window, cx| {
+            crate::app::bind_keys(cx);
+            let pane = cx.new(|cx| {
+                crate::features::terminal::TerminalView::new(std::env::temp_dir(), window, cx)
+            });
+            ws.update(cx, |ws, cx| {
+                assert!(ws.may_close(window, cx));
+                ws.focus_active(window, cx);
+            });
+            let _ = window.draw(cx);
+            pane
+        });
+        cx.simulate_keystrokes("ctrl-`");
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            let focus = window.focused(cx).unwrap();
+            ws.update(cx, |ws, cx| {
+                ws.leader_key(
+                    &gpui_kit::Keystroke::parse("ctrl-space").unwrap(),
+                    window,
+                    cx,
+                );
+                assert!(
+                    focus.is_focused(window),
+                    "leader must not take focus from the floating PTY"
+                );
+            });
+        });
+        cx.simulate_input("printf %s \"$PATH\" > \"$TMPDIR/shell-ready\"");
+        cx.simulate_keystrokes("enter");
+        let inherited = std::env::var("PATH").unwrap();
+        wait_for_shell_output("pane-backend", &inherited);
+        let data = std::env::var("GENTLE_SHELL_GPUI_DATA_DIR").unwrap();
+        wait_for_shell_output("shell-ready", &format!("{inherited}:{data}/terminal/bin"));
+        cx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                assert!(
+                    ws.may_close(window, cx),
+                    "an idle floating shell does not warn"
+                )
+            })
+        });
+        cx.simulate_input("/bin/sh -c 'printf busy > \"$TMPDIR/job-ready\"; read answer'");
+        cx.simulate_keystrokes("enter");
+        wait_for_shell_output("job-ready", "busy");
+        cx.simulate_keystrokes("ctrl-`");
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+            ws.update(cx, |ws, cx| {
+                assert!(
+                    !ws.may_close(window, cx),
+                    "a hidden foreground job must warn"
+                )
+            });
+        });
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn settings_capture_window(
+        cx: &mut TestAppContext,
+    ) -> (
+        gpui_kit::Entity<super::super::SettingsView>,
+        gpui_kit::VisualTestContext,
+    ) {
+        // The real PTY reader wakes GPUI from its I/O thread.
+        cx.executor().allow_parking();
+        let (ws, mut cx) = workspace_window(cx);
+        let settings = cx.update(|window, cx| {
+            cx.set_global(crate::features::settings::InertSettingsProbes);
+            crate::app::bind_keys(cx);
+            ws.update(cx, |ws, cx| {
+                ws.open_settings(window, cx);
+                let Some((super::super::Overlay::Settings(view), _)) = &ws.overlay else {
+                    panic!("no settings view")
+                };
+                view.clone()
+            })
+        });
+        (settings, cx)
     }
 
     fn activate_split(
@@ -1490,6 +2073,123 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn pane_zoom_restores_the_live_split(cx: &mut TestAppContext) {
+        if isolated("features::workspace::view::tests::pane_zoom_restores_the_live_split") {
+            return;
+        }
+        let starts = Rc::new(std::cell::Cell::new(0));
+        let (workspace, mut cx) = workspace_window(cx);
+        let (agent, terminal, tree) = cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(starts.clone()));
+            crate::features::files::init(cx);
+            cx.set_global(PaneFactories {
+                terminal: Some(Rc::new(|_, _, cx| PaneItem {
+                    kind: PaneKind::Terminal,
+                    view: cx.new(|_| Invisible).into(),
+                    focus: cx.focus_handle(),
+                    title: Rc::new(|_| "Terminal".into()),
+                    unsaved: None,
+                })),
+                ..Default::default()
+            });
+            workspace.update(cx, |ws, cx| {
+                ws.open_tab(
+                    PaneKind::Agent,
+                    std::env::temp_dir(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+                let agent = ws.focused_pane().unwrap();
+                ws.on_new_terminal_pane(&super::super::NewTerminalPane, window, cx);
+                let terminal = ws.focused_pane().unwrap();
+                assert_ne!(agent, terminal);
+                let tree = ws.tab_mut().unwrap().built_tree_mut().unwrap();
+                assert!(tree.set_ratio(&[], 0.37));
+                (agent, terminal, tree.clone())
+            })
+        });
+        let entities =
+            |ws: &Workspace| [agent, terminal].map(|id| ws.panes[&id].item.view.entity_id());
+        let original = workspace.read_with(&cx, |ws, _| entities(ws));
+        let menu = |label: &'static str, cx: &mut gpui_kit::VisualTestContext| {
+            for target in ["title-layout-trigger", label] {
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+                let at = cx
+                    .debug_bounds(target)
+                    .unwrap_or_else(|| panic!("missing {target}"))
+                    .center();
+                cx.simulate_click(at, gpui_kit::Modifiers::none());
+            }
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+        menu("Zoom pane", &mut cx);
+        assert!(cx.debug_bounds("workspace-sibling-pane").is_none());
+        let zoom_width = cx
+            .debug_bounds("workspace-focused-pane")
+            .unwrap()
+            .size
+            .width;
+        workspace.read_with(&cx, |ws, _| assert!(!ws.web_shown.contains(&agent)));
+        menu("Restore split", &mut cx);
+        assert!(cx.debug_bounds("workspace-sibling-pane").is_some());
+        assert!(
+            cx.debug_bounds("workspace-focused-pane")
+                .unwrap()
+                .size
+                .width
+                < zoom_width
+        );
+        workspace.read_with(&cx, |ws, _| {
+            assert!(ws.web_shown.contains(&agent));
+            assert_eq!(ws.tab().unwrap().built_tree(), Some(&tree));
+            assert_eq!(ws.focused_pane(), Some(terminal));
+            assert_eq!(entities(ws), original);
+        });
+
+        // Zoom the agent too. Leaving its tab (or workspace) must never
+        // apply zoom to the destination or lose the original tab's split.
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| ws.focus_pane(agent, window, cx));
+        });
+        menu("Zoom pane", &mut cx);
+        assert!(cx.debug_bounds("workspace-sibling-pane").is_none());
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                assert!(ws.web_shown.contains(&agent));
+                ws.open_tab(
+                    PaneKind::Terminal,
+                    std::env::temp_dir(),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+                assert_eq!(ws.tab().unwrap().state.zoomed_pane(), None);
+                ws.activate(0, window, cx);
+                ws.switch_workspace(1, window, cx);
+                assert!(ws.tab().is_none());
+                ws.switch_workspace(0, window, cx);
+                assert_eq!(ws.tab().unwrap().state.zoomed_pane(), Some(agent));
+                assert_eq!(ws.tab().unwrap().built_tree(), Some(&tree));
+                assert_eq!(entities(ws), original);
+                ws.close_pane_now(agent, window, cx);
+                assert_eq!(ws.focused_pane(), Some(terminal));
+                assert_eq!(ws.tab().unwrap().state.zoomed_pane(), None);
+                assert_eq!(ws.panes[&terminal].item.view.entity_id(), original[1]);
+            });
+        });
+        assert_eq!(starts.get(), 1);
+    }
+
+    #[gpui::test]
     fn layout_menu_split_with_agent_activates(cx: &mut TestAppContext) {
         if isolated("features::workspace::view::tests::layout_menu_split_with_agent_activates") {
             return;
@@ -1543,7 +2243,10 @@ pub(super) mod tests {
                             current: 0,
                             panes: HashMap::new(),
                             next_id: 1,
+                            tab_stamps: HashMap::new(),
+                            last_stamp: 0,
                             overlay: None,
+                            floating_terminal: None,
                             web_shown: Default::default(),
                             sidebar: Some(tree),
                             sidebar_cwd: None,
@@ -1563,6 +2266,7 @@ pub(super) mod tests {
                             sidebar_compact: false,
                             tabs_sidebar_hidden: false,
                             badge_picker: None,
+                            bots: Default::default(),
                             open_menu: None,
                             workspace_rename: None,
                             tab_selection: None,
@@ -1592,6 +2296,8 @@ pub(super) mod tests {
                             pane_mode: false,
                             pane_mode_focus: cx.focus_handle(),
                             leader: None,
+                            selected_machine: None,
+                            tab_remote_roots: HashMap::new(),
                             which_key: None,
                             tab_list: crate::features::workspace::sidebars::TabList::new(cx),
                             recent_folders: Vec::new(),
@@ -1622,6 +2328,7 @@ pub(super) mod tests {
                             id: 1,
                             pinned: false,
                             state: TabState::Built {
+                                zoomed: false,
                                 tree: PaneTree::Leaf(1),
                                 focused: 1,
                             },
@@ -1715,6 +2422,400 @@ pub(super) mod tests {
                 .expect("a new agent tab");
             assert_eq!(resumed.session_file.as_ref(), Some(&file));
             assert_eq!(resumed.cwd, root);
+        });
+    }
+
+    /// One toast drawn alone, so a test can find it and click it.
+    struct ToastHost(gpui_kit::Entity<gpui_kit::component::notification::Notification>);
+
+    impl gpui_kit::Render for ToastHost {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            use gpui_kit::{InteractiveElement as _, ParentElement as _};
+            gpui_kit::div().child(
+                gpui_kit::div()
+                    .debug_selector(|| "agent-toast".into())
+                    .child(self.0.clone()),
+            )
+        }
+    }
+
+    /// Workspace A shows a terminal tab over an agent tab, workspace B is
+    /// shown, and that agent finishes a task: its "Task done" toast and the
+    /// agent's pane.
+    fn agent_toast_elsewhere(
+        workspace: &gpui_kit::Entity<Workspace>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> (
+        gpui_kit::Entity<gpui_kit::component::notification::Notification>,
+        super::super::PaneId,
+        gpui_kit::Entity<crate::features::session::SessionView>,
+    ) {
+        use gentle_core::tools::TodoTask;
+        use gpui_kit::component::WindowExt as _;
+
+        let task = |status: &str| TodoTask {
+            title: "Wire the toast".into(),
+            status: status.into(),
+            note: None,
+        };
+        let (agent, session) = cx.update(|window, cx| {
+            cx.set_global(crate::features::session::InertTestBackend(
+                Default::default(),
+            ));
+            crate::features::session::todo_style::set_test_toasts(true, cx);
+            cx.set_global(PaneFactories {
+                terminal: Some(Rc::new(|_, _, cx| PaneItem {
+                    kind: PaneKind::Terminal,
+                    view: cx.new(|_| Invisible).into(),
+                    focus: cx.focus_handle(),
+                    title: Rc::new(|_| "Terminal".into()),
+                    unsaved: None,
+                })),
+                ..Default::default()
+            });
+            workspace.update(cx, |ws, cx| {
+                let root = ws.root();
+                ws.open_tab(PaneKind::Agent, root.clone(), None, None, window, cx);
+                let agent = ws.focused_pane().unwrap();
+                let session = ws.active_session().unwrap();
+                ws.open_tab(PaneKind::Terminal, root.clone(), None, None, window, cx);
+                ws.switch_workspace(1, window, cx);
+                ws.open_tab(PaneKind::Terminal, root, None, None, window, cx);
+                (agent, session)
+            })
+        });
+        cx.run_until_parked();
+        session.update(cx, |session, cx| {
+            session.apply_todo(vec![task("pending")], cx);
+            session.apply_todo(vec![task("done")], cx);
+        });
+        cx.run_until_parked();
+        let toast = cx.update(|window, cx| window.notifications(cx).last().cloned());
+        (toast.expect("the agent's toast"), agent, session)
+    }
+
+    /// Click `toast`, drawn in a window of its own (without its slide-in, so
+    /// it is where it lands).
+    fn click_toast(
+        cx: &mut TestAppContext,
+        toast: gpui_kit::Entity<gpui_kit::component::notification::Notification>,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, cx) = cx.add_window_view(|_, _| ToastHost(toast));
+        cx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let at = cx.debug_bounds("agent-toast").expect("the toast").center();
+        cx.simulate_click(at, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    /// A toast an agent raised, clicked while another workspace shows: the
+    /// window shows that agent (its workspace, its tab, its pane, focused)
+    /// and its task list stays folded, so it isn't left open for later visits.
+    #[gpui::test]
+    fn toast_opens_agent_in_another_workspace(cx: &mut TestAppContext) {
+        if isolated("features::workspace::view::tests::toast_opens_agent_in_another_workspace") {
+            return;
+        }
+        let (workspace, mut wcx) = workspace_window(cx);
+        let (toast, agent, session) = agent_toast_elsewhere(&workspace, &mut wcx);
+        workspace.read_with(&wcx, |ws, _| {
+            assert_eq!(ws.current, 1);
+            assert_ne!(ws.focused_pane(), Some(agent));
+        });
+        assert!(!session.read_with(&wcx, |s, _| s.todo_open()));
+
+        click_toast(cx, toast);
+        wcx.run_until_parked();
+
+        assert!(!session.read_with(&wcx, |s, _| s.todo_open()));
+        wcx.update(|window, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.current, 0, "the agent's workspace");
+            assert_eq!(ws.spaces[0].active, 0, "the agent's tab");
+            assert_eq!(ws.focused_pane(), Some(agent), "the agent's pane");
+            assert!(ws.panes[&agent].item.focus.contains_focused(window, cx));
+        });
+    }
+
+    /// The agent behind a toast was closed: a click on it changes nothing.
+    #[gpui::test]
+    fn toast_opens_agent_noop_once_closed(cx: &mut TestAppContext) {
+        if isolated("features::workspace::view::tests::toast_opens_agent_noop_once_closed") {
+            return;
+        }
+        let (workspace, mut wcx) = workspace_window(cx);
+        let (toast, agent, session) = agent_toast_elsewhere(&workspace, &mut wcx);
+        let shown = wcx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.switch_workspace(0, window, cx);
+                ws.close_pane_now(agent, window, cx);
+                ws.switch_workspace(1, window, cx);
+                ws.focused_pane()
+            })
+        });
+        drop(session);
+        wcx.run_until_parked();
+
+        click_toast(cx, toast);
+        wcx.run_until_parked();
+
+        workspace.read_with(&wcx, |ws, _| {
+            assert_eq!(ws.current, 1);
+            assert_eq!(ws.focused_pane(), shown);
+            assert!(!ws.panes.contains_key(&agent));
+            assert_eq!(ws.spaces[0].tabs.len(), 1);
+        });
+    }
+
+    /// A workspace showing a tab that follows another machine's session
+    /// (its machine isn't known here, so it never connects), with a
+    /// terminal factory that would open one.
+    fn with_remote_tab(
+        cx: &mut TestAppContext,
+    ) -> (gpui_kit::Entity<Workspace>, gpui_kit::VisualTestContext) {
+        let (workspace, mut cx) = workspace_window(cx);
+        cx.update(|window, cx| {
+            crate::features::files::init(cx);
+            cx.set_global(PaneFactories {
+                terminal: Some(Rc::new(|_, _, cx| PaneItem {
+                    kind: PaneKind::Terminal,
+                    view: cx.new(|_| Invisible).into(),
+                    focus: cx.focus_handle(),
+                    title: Rc::new(|_| "Terminal".into()),
+                    unsaved: None,
+                })),
+                ..Default::default()
+            });
+            let at = crate::features::remote::SessionRef {
+                machine: "SHA256:unknown".into(),
+                machine_name: "studio".into(),
+                session: "7".into(),
+                title: "agent".into(),
+            };
+            workspace.update(cx, |ws, cx| {
+                ws.on_open_remote_session(&crate::features::remote::OpenSession(at), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        (workspace, cx)
+    }
+
+    #[gpui::test]
+    fn a_remote_tab_is_shown_but_never_saved(cx: &mut TestAppContext) {
+        let (workspace, cx) = with_remote_tab(cx);
+        workspace.read_with(&cx, |ws, cx| {
+            assert_eq!(ws.spaces[0].tabs.len(), 1);
+            let pane = &ws.panes[&ws.focused_pane().unwrap()];
+            assert_eq!(pane.title.as_ref(), "agent · studio");
+            assert!(ws.snapshot(cx).workspaces[0].tabs.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn conversation_only_refuses_local_screens(cx: &mut TestAppContext) {
+        use super::super::PaletteAction;
+        use gentle_core::commands::Screen;
+        use gpui_kit::component::WindowExt as _;
+
+        let (workspace, mut cx) = with_remote_tab(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let pane = ws.focused_pane();
+                // A missing Tower factory would also produce a notification. Install an
+                // inert one so reaching it would open a pane, never a service.
+                let mut factories = PaneFactories::get(cx);
+                factories.tower = factories.terminal.clone();
+                cx.set_global(factories);
+                for action in [
+                    PaletteAction::Screen(Screen::Changes),
+                    PaletteAction::Screen(Screen::Tower),
+                    PaletteAction::Memory,
+                ] {
+                    let before = window.notifications(cx).len();
+                    ws.run_palette_action(action, window, cx);
+                    assert!(ws.overlay.is_none());
+                    assert_eq!(ws.focused_pane(), pane);
+                    assert_eq!(window.notifications(cx).len(), before + 1);
+                }
+                // Its past conversations are its machine's: the sessions
+                // screen opens, and never on this computer's files.
+                for action in [
+                    PaletteAction::Screen(Screen::Resume),
+                    PaletteAction::Sessions,
+                ] {
+                    let before = window.notifications(cx).len();
+                    ws.run_palette_action(action, window, cx);
+                    let Some((super::super::Overlay::Sessions(view), _)) = &ws.overlay else {
+                        panic!("the sessions screen");
+                    };
+                    assert!(!view.read(cx).on_this_computers_files());
+                    assert_eq!(window.notifications(cx).len(), before);
+                    ws.close_overlay(window, cx);
+                }
+                // A window command in a terminal uses its cwd, not the fallback agent.
+                let cwd = ws.root().join("terminal-folder");
+                ws.open_tab(PaneKind::Terminal, cwd.clone(), None, None, window, cx);
+                let count = ws.panes.len();
+                ws.run_palette_action(PaletteAction::Screen(Screen::Tower), window, cx);
+                assert_eq!(ws.panes.len(), count + 1);
+                assert_eq!(ws.panes[&ws.focused_pane().unwrap()].cwd, cwd);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn conversation_only_refuses_events_from_the_issuing_tab(cx: &mut TestAppContext) {
+        use crate::features::session::SessionEvent;
+        use gentle_core::commands::Screen;
+        use gpui_kit::component::WindowExt as _;
+
+        let (workspace, mut cx) = with_remote_tab(cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                let issuer = ws.focused_pane().unwrap();
+                let remote = ws.active_session().unwrap();
+                ws.open_tab(PaneKind::Terminal, ws.root(), None, None, window, cx);
+                let focused = ws.focused_pane();
+                assert_ne!(focused, Some(issuer));
+                let count = ws.panes.len();
+                for event in [
+                    SessionEvent::OpenFile {
+                        path: ws.root().join("fixture.rs"),
+                        line: None,
+                    },
+                    SessionEvent::OpenWeb("https://example.invalid".into()),
+                    SessionEvent::OpenMemory(Default::default()),
+                    SessionEvent::OpenScreen(Screen::Changes),
+                    SessionEvent::OpenScreen(Screen::Tower),
+                ] {
+                    let before = window.notifications(cx).len();
+                    ws.on_session_event(issuer, &remote, &event, window, cx);
+                    assert_eq!(window.notifications(cx).len(), before + 1);
+                    assert!(ws.overlay.is_none());
+                    assert_eq!(ws.panes.len(), count);
+                    assert_eq!(ws.focused_pane(), focused);
+                }
+                // `/resume` from the remote tab shows that tab and lists its
+                // machine's conversations.
+                let before = window.notifications(cx).len();
+                let resume = SessionEvent::OpenScreen(Screen::Resume);
+                ws.on_session_event(issuer, &remote, &resume, window, cx);
+                assert_eq!(window.notifications(cx).len(), before);
+                assert!(matches!(
+                    ws.overlay,
+                    Some((super::super::Overlay::Sessions(_), _))
+                ));
+                assert_eq!(ws.focused_pane(), Some(issuer));
+                assert_eq!(ws.panes.len(), count);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn conversation_only_tower_uses_the_issuing_machine(cx: &mut TestAppContext) {
+        use crate::features::session::{InertTestBackend, SessionEvent};
+        use gentle_core::commands::Screen;
+
+        if isolated(
+            "features::workspace::view::tests::conversation_only_tower_uses_the_issuing_machine",
+        ) {
+            return;
+        }
+        let (workspace, mut cx) = with_remote_tab(cx);
+        cx.update(|window, cx| {
+            cx.set_global(InertTestBackend(Default::default()));
+            let mut factories = PaneFactories::get(cx);
+            factories.tower = Some(Rc::new(|_, _, cx| PaneItem {
+                kind: PaneKind::Tower,
+                view: cx.new(|_| Invisible).into(),
+                focus: cx.focus_handle(),
+                title: Rc::new(|_| "Tower".into()),
+                unsaved: None,
+            }));
+            cx.set_global(factories);
+            workspace.update(cx, |ws, cx| {
+                let remote = ws.focused_pane().unwrap();
+                let cwd = ws
+                    .root()
+                    .join(format!("local-tower-{}", std::process::id()));
+                std::fs::create_dir(&cwd).unwrap();
+                ws.open_tab(PaneKind::Agent, cwd.clone(), None, None, window, cx);
+                let issuer = ws.focused_pane().unwrap();
+                let local = ws.active_session().unwrap();
+                ws.reveal_pane(remote, window, cx);
+                ws.on_session_event(
+                    issuer,
+                    &local,
+                    &SessionEvent::OpenScreen(Screen::Tower),
+                    window,
+                    cx,
+                );
+                let pane = &ws.panes[&ws.focused_pane().unwrap()];
+                assert_eq!(pane.item.kind, PaneKind::Tower);
+                assert_eq!(pane.cwd, cwd);
+                std::fs::remove_dir(cwd).unwrap();
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn relay_terminal_files_panel_notice_preserves_action_refusals(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+
+        let (workspace, mut cx) = with_remote_tab(cx);
+        let session = workspace.read_with(&cx, |ws, _| ws.active_session().unwrap());
+        cx.update(|window, cx| {
+            let tree = cx.new(|cx| {
+                crate::features::files::FileTreeView::new(std::env::temp_dir(), window, cx)
+            });
+            workspace.update(cx, |ws, cx| {
+                ws.sidebar = Some(tree.clone());
+                ws.sync_sidebar_cwd(cx);
+            });
+            assert_eq!(
+                tree.read(cx).unavailable(),
+                Some(crate::features::remote::conversation_only("studio").as_str())
+            );
+        });
+        // Each says why instead of opening: a terminal, a page, a file.
+        let shown = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.notifications(cx).len())
+        };
+        let panes = workspace.read_with(&cx, |ws, _| ws.panes.len());
+        let before = shown(&mut cx);
+        cx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.on_new_terminal_tab(&super::super::NewTerminalTab, window, cx)
+            })
+        });
+        assert_eq!(shown(&mut cx), before + 1, "Terminal");
+        cx.update(|_, cx| {
+            session.update(cx, |_, cx| {
+                cx.emit(crate::features::session::SessionEvent::OpenWeb(
+                    "http://localhost:3000".into(),
+                ))
+            })
+        });
+        assert_eq!(shown(&mut cx), before + 2, "Browser");
+        cx.update(|_, cx| {
+            session.update(cx, |_, cx| {
+                cx.emit(crate::features::session::SessionEvent::OpenFile {
+                    path: "/srv/app/main.rs".into(),
+                    line: None,
+                })
+            })
+        });
+        assert_eq!(shown(&mut cx), before + 3, "a file of the conversation");
+        workspace.read_with(&cx, |ws, _| {
+            assert_eq!(ws.panes.len(), panes, "nothing opened");
+            assert!(ws.stages.is_empty(), "no browser card");
         });
     }
 }

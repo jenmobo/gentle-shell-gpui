@@ -5,15 +5,18 @@
 use super::badge::Mark;
 use super::tab_panel::TabMenu;
 use super::*;
+use crate::shared::button::ActionButton;
 use crate::shared::language;
 
 mod accordion;
+mod bots;
 mod compact;
 mod keys;
+mod machines;
 mod parts;
 
-pub(super) use keys::TabList;
 pub use keys::bind_keys;
+pub(super) use keys::{TabList, TabListKind};
 
 /// One tab as the sidebar draws it.
 #[derive(Clone)]
@@ -33,6 +36,8 @@ pub(super) struct TabEntry {
     pub pinned: bool,
     pub running: bool,
     pub needs_you: bool,
+    /// This machine's server lists one of its agents as stopped, failing.
+    pub failed: bool,
     /// Panes tiled in the tab.
     pub panes: usize,
     /// Its agent's task list (drawn while Progress on tab is on).
@@ -54,9 +59,11 @@ impl TabEntry {
         }
     }
 
-    /// The expanded navigator's inline loading or attention indicator.
+    /// The expanded navigator's inline loading, attention or failure
+    /// indicator.
     pub fn status_dot(&self, reduce_motion: bool) -> Option<Div> {
         expanded_agent_status(self.running, self.needs_you, reduce_motion)
+            .or_else(|| self.failed.then(failed_agent_status))
     }
 
     pub fn tooltip(&self, cx: &App) -> SharedString {
@@ -96,6 +103,16 @@ fn expanded_agent_status(running: bool, needs_you: bool, reduce_motion: bool) ->
     } else {
         slot.child(ui::spinner(gpui_kit::component::Size::XSmall, ui::accent()))
     })
+}
+
+/// A red dot in the same slot: the agent stopped, failing.
+fn failed_agent_status() -> Div {
+    h_flex()
+        .flex_none()
+        .size(rems(12. / 16.))
+        .items_center()
+        .justify_center()
+        .child(div().size(rems(6. / 16.)).rounded_full().bg(ui::danger()))
 }
 
 /// One workspace as the sidebar draws it.
@@ -158,6 +175,7 @@ pub(super) fn pane_kind_name(kind: PaneKind, cx: &App) -> String {
         PaneKind::History => "workspace.pane_kind.git",
         PaneKind::Canvas => "workspace.pane_kind.canvas",
         PaneKind::Tower => "workspace.pane_kind.tower",
+        PaneKind::Browser => "workspace.pane_kind.browser",
     };
     language::text(cx, key)
 }
@@ -182,6 +200,9 @@ pub(super) fn saved_title(pane: &SavedPane, cx: &App) -> SharedString {
 impl Workspace {
     /// The left sidebar's content.
     pub(super) fn render_tab_sidebar(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+        // Compact here is the effective one (also when the window is too
+        // narrow), which the scroll anchor needs to pick the right list.
+        self.tab_list.rail_shown.set(compact);
         if compact {
             self.render_compact_sidebar(self.sidebar_compact, cx)
         } else {
@@ -189,7 +210,10 @@ impl Workspace {
         }
     }
 
-    pub(super) fn sidebar_spaces(&self) -> Vec<SpaceEntry> {
+    /// The workspaces as the sidebar lists them. While a machine is
+    /// selected none shows as current: there is one selection, and the
+    /// shortcuts act on it.
+    pub(super) fn sidebar_spaces(&self, cx: &App) -> Vec<SpaceEntry> {
         self.spaces
             .iter()
             .enumerate()
@@ -197,21 +221,38 @@ impl Workspace {
                 index,
                 name: space.name.clone().into(),
                 mark: Mark::of(space),
-                current: index == self.current,
+                current: index == self.current && self.selected_machine.is_none(),
                 activity: self.space_activity(space),
-                tabs: space.tabs.len(),
+                tabs: space
+                    .tabs
+                    .iter()
+                    .filter(|tab| self.tab_machine(&tab.state, cx).is_none())
+                    .count(),
             })
             .collect()
     }
 
+    /// The machine (its key) whose session a tab follows: such a tab lists
+    /// under that machine, not under its workspace.
+    pub(in super::super) fn tab_machine(&self, state: &TabState, cx: &App) -> Option<String> {
+        let TabState::Built { focused, .. } = state else {
+            return None;
+        };
+        let session = self.panes.get(focused)?.session.as_ref()?.read(cx);
+        session.remote_session().map(|at| at.machine.clone())
+    }
+
     /// The tabs of workspace `index`: built ones with their panes' titles and
-    /// state, unbuilt ones from what was saved (idle, no live pane).
+    /// state, unbuilt ones from what was saved (idle, no live pane). Tabs
+    /// following another machine's session list under that machine.
+    /// They come in the order they are drawn ([`tab_order`]).
     pub(super) fn sidebar_tabs(&self, index: usize, cx: &App) -> Vec<TabEntry> {
         let Some(space) = self.spaces.get(index) else {
             return Vec::new();
         };
-        let current = index == self.current;
-        space
+        let current = index == self.current && self.selected_machine.is_none();
+        let failed = self.failed_here(cx);
+        let mut entries: Vec<Option<TabEntry>> = space
             .tabs
             .iter()
             .enumerate()
@@ -233,11 +274,12 @@ impl Workspace {
                             pinned: tab.pinned,
                             running: false,
                             needs_you: false,
+                            failed: false,
                             panes: saved.layout.len(),
                             todo: None,
                         }
                     }
-                    TabState::Built { tree, focused } => {
+                    TabState::Built { tree, focused, .. } => {
                         let leaves = tree.leaves();
                         TabEntry {
                             space: index,
@@ -255,13 +297,42 @@ impl Workspace {
                             needs_you: leaves
                                 .iter()
                                 .any(|pane| self.panes.get(pane).is_some_and(|p| p.needs_you)),
+                            failed: leaves.iter().any(|pane| {
+                                self.panes
+                                    .get(pane)
+                                    .and_then(|p| p.session.as_ref())
+                                    .and_then(|session| session.read(cx).served())
+                                    .is_some_and(|served| failed.iter().any(|id| id == served))
+                            }),
                             panes: leaves.len(),
                             todo: self.tab_todo(tab),
                         }
                     }
                 }
             })
+            .map(Some)
+            .collect();
+        // Another machine's tabs list under it, not here; `entries` stays
+        // indexed by tab, as the display order reads it.
+        for (entry, tab) in entries.iter_mut().zip(&space.tabs) {
+            if self.tab_machine(&tab.state, cx).is_some() {
+                *entry = None;
+            }
+        }
+        self.tab_display_order(index, cx)
+            .into_iter()
+            .filter_map(|i| entries.get_mut(i)?.take())
             .collect()
+    }
+
+    /// The expanded Workspaces rows. Palette and rail navigation keep every
+    /// terminal tab because neither lists the open terminals under Machines.
+    fn accordion_tabs(&self, index: usize, cx: &App) -> Vec<TabEntry> {
+        let mut tabs = self.visible_tabs(index, cx);
+        tabs.retain(|tab| {
+            !self.tab_lists_under_machine(&self.spaces[index].tabs[tab.index].state, cx)
+        });
+        tabs
     }
 
     /// A click on a tab of any workspace: switch there first, then show it;
@@ -286,7 +357,12 @@ impl Workspace {
             self.switch_workspace(space, window, cx);
         } else {
             // Ranges follow the tabs the search leaves visible.
-            let visible: Vec<usize> = self.visible_tabs(space, cx).iter().map(|t| t.id).collect();
+            let tabs = if self.tab_list.rail_shown.get() {
+                self.visible_tabs(space, cx)
+            } else {
+                self.accordion_tabs(space, cx)
+            };
+            let visible: Vec<usize> = tabs.into_iter().map(|t| t.id).collect();
             self.on_tab_click(index, event, Some(visible), window, cx);
         }
     }
@@ -317,11 +393,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (space, index, id) = (tab.space, tab.index, tab.id);
-        let row = row.cursor_pointer().on_click(cx.listener(
-            move |this, event: &ClickEvent, window, cx| {
+        let row = row
+            .debug_selector(|| format!("sidebar-tab-{space}-{index}"))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.open_sidebar_tab(space, index, event, window, cx)
-            },
-        ));
+            }));
         let tabs = &self.spaces[space].tabs;
         let actions = TabMenu {
             space,
@@ -331,6 +408,7 @@ impl Workspace {
             can_up: index > 0 && tabs[index - 1].pinned == tab.pinned,
             can_down: index + 1 < tabs.len() && tabs[index + 1].pinned == tab.pinned,
             compact: false,
+            on_server: self.tab_runs_on_server(&tabs[index], cx),
         };
         // The menu works on any tab, built or not, in any workspace: it only
         // reorders, pins or closes. Dragging reorders within the shown one.
@@ -411,8 +489,8 @@ impl Workspace {
         id: &'static str,
         icon: IconName,
         cx: &mut Context<Self>,
-    ) -> Button {
-        Button::new(id)
+    ) -> ActionButton {
+        ActionButton::new(id)
             .ghost()
             .xsmall()
             .icon(Icon::new(icon))

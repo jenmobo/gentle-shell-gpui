@@ -1,7 +1,7 @@
 //! Screen chrome (`Render`) plus the badge and notice shared by the views.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
@@ -11,6 +11,7 @@ use gpui_kit::*;
 use super::{Mode, ProvidersEvent, ProvidersView};
 use crate::shared::language;
 use crate::shared::ui;
+use crate::shared::ui::ScrollArea as _;
 
 /// Rounded initial badge for a provider.
 pub(super) fn badge(name: &str, signed_in: bool) -> Div {
@@ -63,12 +64,66 @@ pub(super) fn notice(icon: IconName, color: Hsla, text: String) -> Div {
         )
 }
 
+impl ProvidersView {
+    /// The header's line: whose credentials these are.
+    pub(crate) fn hint(&self, cx: &App) -> String {
+        match (self.mode, &self.machine) {
+            (Mode::Logout, None) => language::text(cx, "providers.header.logout_hint"),
+            (_, None) => language::text(cx, "providers.header.hint"),
+            (Mode::Logout, Some((machine, _))) => {
+                language::text(cx, "providers.header.machine_logout_hint")
+                    .replace("{}", &machine.name)
+            }
+            (_, Some((machine, _))) => {
+                language::text(cx, "providers.header.machine_hint").replace("{}", &machine.name)
+            }
+        }
+    }
+
+    /// Why it can't sign in on the other machine, when it can't.
+    #[cfg(test)]
+    pub(crate) fn machine_refusal(&self) -> Option<&str> {
+        self.machine.as_ref()?.1.as_deref()
+    }
+}
+
 impl Render for ProvidersView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let listing = self.flow.is_none()
             && self.pending_logout.is_none()
             && !(self.error.is_some() && self.helper.is_none());
-        let body: AnyElement = if let Some((cwd, label)) = &self.remote {
+        let refused = self
+            .machine
+            .as_ref()
+            .and_then(|(machine, why)| Some((machine, why.as_ref()?)));
+        let body: AnyElement = if let Some((machine, why)) = refused {
+            let open = crate::features::remote::OpenTerminal {
+                machine: machine.fingerprint.clone(),
+                name: machine.name.clone(),
+                cwd: "~".into(),
+            };
+            v_flex()
+                .gap_3()
+                .child(notice(IconName::SquareTerminal, ui::accent(), why.clone()))
+                .child(
+                    h_flex().child(
+                        ActionButton::new("providers-machine-terminal")
+                            .debug_selector(|| "providers-machine-terminal".into())
+                            .primary()
+                            .small()
+                            .icon(Icon::new(IconName::SquareTerminal))
+                            .label(format!(
+                                "{} {}",
+                                language::text(cx, "providers.remote.open_terminal_prefix"),
+                                machine.name
+                            ))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(ProvidersEvent::MachineTerminal(open.clone()))
+                            })),
+                    ),
+                )
+                .into_any_element()
+        } else if let Some((cwd, label)) = &self.remote {
             let (cwd, label) = (cwd.clone(), label.clone());
             let command = if self.mode == Mode::Logout {
                 "/logout"
@@ -103,7 +158,7 @@ impl Render for ProvidersView {
                 .when(self.mode == Mode::Manage, |d| {
                     d.child(
                         h_flex().child(
-                            Button::new("providers-remote-login")
+                            ActionButton::new("providers-remote-login")
                                 .primary()
                                 .small()
                                 .icon(Icon::new(IconName::SquareTerminal))
@@ -132,7 +187,12 @@ impl Render for ProvidersView {
                         "{} {}?{}",
                         language::text(cx, "providers.logout.title_prefix"),
                         provider.name,
-                        language::text(cx, "providers.logout.why"),
+                        match &self.machine {
+                            Some((machine, _)) =>
+                                language::text(cx, "providers.logout.why_machine")
+                                    .replace("{}", &machine.name),
+                            None => language::text(cx, "providers.logout.why"),
+                        },
                     ),
                 ))
                 .child(
@@ -140,8 +200,7 @@ impl Render for ProvidersView {
                         .gap_2()
                         .child(div().flex_1())
                         .child(
-                            Button::new("cancel-provider-logout")
-                                .ghost()
+                            ActionButton::new("cancel-provider-logout")
                                 .small()
                                 .label(language::text(cx, "providers.cancel"))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -150,7 +209,7 @@ impl Render for ProvidersView {
                                 })),
                         )
                         .child(
-                            Button::new("confirm-provider-logout")
+                            ActionButton::new("confirm-provider-logout")
                                 .primary()
                                 .small()
                                 .label(language::text(cx, "providers.sign_out"))
@@ -213,15 +272,10 @@ impl Render for ProvidersView {
                                     .truncate()
                                     .text_xs()
                                     .text_color(ui::muted())
-                                    .child(match self.mode {
-                                        Mode::Logout => {
-                                            language::text(cx, "providers.header.logout_hint")
-                                        }
-                                        _ => language::text(cx, "providers.header.hint"),
-                                    }),
+                                    .child(self.hint(cx)),
                             )
                             .child(
-                                Button::new("providers-close")
+                                ActionButton::new("providers-close")
                                     .ghost()
                                     .xsmall()
                                     .icon(Icon::new(IconName::X))
@@ -246,7 +300,7 @@ impl Render for ProvidersView {
                             .id("providers-body")
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
+                            .scroll_y()
                             .p_4()
                             .child(body),
                     )
@@ -260,9 +314,8 @@ impl Render for ProvidersView {
                                 .border_color(ui::border())
                                 .child(div().flex_1())
                                 .child(
-                                    Button::new("flow-back")
+                                    ActionButton::new("flow-back")
                                         .small()
-                                        .ghost()
                                         .icon(Icon::new(if finished {
                                             IconName::ArrowLeft
                                         } else {

@@ -1,9 +1,11 @@
 //! The task list's other looks (Configuration › Appearance › Task list):
 //! a chip by the composer, a progress line, a side panel, a card above the
 //! composer, a corner widget and a drawer rising from behind the composer.
+//! The board is `todo_board`.
 //! The island (the default) is `todo_island`; every look shares its rows,
 //! its fold state and its morph.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use gentle_core::todo_view::{self, Change, Corner, Progress, TodoStyle};
@@ -23,6 +25,7 @@ use super::todo_island::{
 use crate::features::session::{SessionView, todo_style};
 use crate::shared::language;
 use crate::shared::ui;
+use crate::shared::ui::ScrollArea as _;
 
 /// The side panel's width, and the narrowest conversation it leaves; below
 /// that the list shows as the island.
@@ -83,7 +86,7 @@ impl Render for TodoCornerDrag {
     }
 }
 
-fn tone(progress: Progress) -> Hsla {
+pub(super) fn tone(progress: Progress) -> Hsla {
     if progress.finished() {
         ui::success()
     } else if progress.blocked > 0 {
@@ -223,56 +226,164 @@ fn compact_row(
         )
 }
 
-/// A task as a one-line panel row: its status badge, its title (struck
-/// once done) and, while blocked or in progress, its note after it.
-fn compact_task_row(task: &TodoTask) -> AnyElement {
-    let done = task.status == "done" || task.status == "dropped";
-    let note = task
-        .note
-        .as_deref()
-        .filter(|n| !n.trim().is_empty() && !done)
-        .map(str::to_string);
-    let note_color = match task.status.as_str() {
-        "blocked" => ui::warning(),
-        "in_progress" => ui::accent(),
-        _ => ui::faint(),
-    };
-    h_flex()
-        .h(rems(26. / 16.))
-        .px_2()
-        .gap_2()
-        .items_center()
-        .rounded_lg()
-        .when(task.status == "in_progress", |d| {
-            d.bg(ui::accent().opacity(0.07))
-        })
-        .child(todo_badge(&task.status).size(rems(14. / 16.)))
-        .child(
-            div()
-                .flex_none()
-                .max_w(relative(if note.is_some() { 0.62 } else { 1. }))
-                .truncate()
-                .text_size(rems(12. / 16.))
-                .text_color(if done { ui::faint() } else { ui::fg() })
-                .when(done, |d| d.line_through())
-                .child(task.title.clone()),
-        )
-        .when_some(note, |d, note| {
-            d.child(
+pub(in crate::features::session) struct TaskTooltip(pub(in crate::features::session) String);
+
+impl Render for TaskTooltip {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = self.0.clone();
+        let content = self.0.clone();
+        div()
+            .debug_selector(move || format!("todo-panel-task-tooltip:{title}"))
+            .child(
+                Tooltip::element(move |_, _| {
+                    h_flex()
+                        .debug_selector(|| "todo-tooltip-content".into())
+                        .max_w(rems(22.))
+                        .child(
+                            div()
+                                .debug_selector(|| "todo-tooltip-text".into())
+                                .flex_1()
+                                .min_w_0()
+                                .child(content.clone()),
+                        )
+                })
+                .p_2()
+                .max_w(rems(24.))
+                .build(window, cx),
+            )
+    }
+}
+
+fn task_overflow_measure(
+    text: String,
+    size: f32,
+    overflow: Entity<Cell<bool>>,
+) -> impl IntoElement {
+    let multiline = text.contains(['\n', '\r']);
+    let text = text.replace(['\n', '\r'], " ");
+    canvas(
+        move |bounds, window, cx| {
+            let run = window.text_style().to_run(text.len());
+            let size = rems(size / 16.).to_pixels(window.rem_size());
+            let width = window
+                .text_system()
+                .shape_line(text.clone().into(), size, &[run], None)
+                .width;
+            let is_clipped = multiline || width > bounds.size.width;
+            if overflow.read(cx).replace(is_clipped) != is_clipped {
+                let view = window.current_view();
+                cx.defer(move |cx| cx.notify(view));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
+#[derive(IntoElement)]
+struct PanelTaskRow {
+    index: usize,
+    task: TodoTask,
+}
+
+impl RenderOnce for PanelTaskRow {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let task = &self.task;
+        let overflow = window.use_keyed_state(
+            SharedString::from(format!("todo-panel-overflow-{}", self.index)),
+            cx,
+            |_, _| Cell::new(false),
+        );
+        let clipped = overflow.read(cx).get();
+        let note_overflow = window.use_keyed_state(
+            SharedString::from(format!("todo-panel-note-overflow-{}", self.index)),
+            cx,
+            |_, _| Cell::new(false),
+        );
+        let note_clipped = note_overflow.read(cx).get();
+        let title = task.title.replace(['\n', '\r'], " ");
+        let full_title = task.title.clone();
+        let done = task.status == "done" || task.status == "dropped";
+        let note = task
+            .note
+            .as_deref()
+            .filter(|n| !n.trim().is_empty() && !done)
+            .map(str::to_string);
+        let note_color = match task.status.as_str() {
+            "blocked" => ui::warning(),
+            "in_progress" => ui::accent(),
+            _ => ui::faint(),
+        };
+        h_flex()
+            .id(SharedString::from(format!(
+                "todo-panel-task-{}",
+                self.index
+            )))
+            .min_h(rems(26. / 16.))
+            .px_2()
+            .gap_2()
+            .items_start()
+            .rounded_lg()
+            .when(task.status == "in_progress", |d| {
+                d.bg(ui::accent().opacity(0.07))
+            })
+            .child(
                 div()
+                    .pt_1()
+                    .child(todo_badge(&task.status).size(rems(14. / 16.))),
+            )
+            .child(
+                v_flex()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_size(rems(11. / 16.))
-                    .text_color(note_color)
-                    .child(note),
+                    .py_1()
+                    .child(
+                        div()
+                            .id("todo-panel-task-title")
+                            .debug_selector(|| "todo-panel-task-title".into())
+                            .when(clipped, |title| {
+                                title.tooltip(move |_, cx| {
+                                    cx.new(|_| TaskTooltip(full_title.clone())).into()
+                                })
+                            })
+                            .relative()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(rems(12. / 16.))
+                            .text_color(if done { ui::faint() } else { ui::fg() })
+                            .when(done, |d| d.line_through())
+                            .child(title)
+                            .child(task_overflow_measure(task.title.clone(), 12., overflow)),
+                    )
+                    .when_some(note, |d, note| {
+                        let displayed = note.replace(['\n', '\r'], " ");
+                        let measured = note.clone();
+                        d.child(
+                            div()
+                                .id("todo-panel-task-note")
+                                .debug_selector(|| "todo-panel-task-note".into())
+                                .when(note_clipped, |line| {
+                                    line.tooltip(move |_, cx| {
+                                        cx.new(|_| TaskTooltip(note.clone())).into()
+                                    })
+                                })
+                                .relative()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(rems(11. / 16.))
+                                .text_color(note_color)
+                                .child(displayed)
+                                .child(task_overflow_measure(measured, 11., note_overflow)),
+                        )
+                    }),
             )
-        })
-        .into_any_element()
+            .into_any_element()
+    }
 }
 
 /// A thin bar filled to the list's progress.
-fn progress_bar(progress: Progress) -> Div {
+pub(super) fn progress_bar(progress: Progress) -> Div {
     div()
         .h(px(4.))
         .w_full()
@@ -347,6 +458,12 @@ impl SessionView {
         todo_style::style(cx) == TodoStyle::Panel
     }
 
+    /// The list is unfolded.
+    #[cfg(test)]
+    pub(crate) fn todo_open(&self) -> bool {
+        self.todo.open
+    }
+
     /// The list's progress and lines for the tab, while it has tasks.
     pub fn todo_brief(&self, cx: &App) -> Option<TodoBrief> {
         if self.todo.tasks.is_empty() {
@@ -373,11 +490,7 @@ impl SessionView {
 
     /// A new list from the agent: show it, draw in what just finished and,
     /// with Task notices on, announce what finished or blocked.
-    pub(in crate::features::session) fn apply_todo(
-        &mut self,
-        tasks: Vec<TodoTask>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn apply_todo(&mut self, tasks: Vec<TodoTask>, cx: &mut Context<Self>) {
         let changes = self.todo.apply(tasks);
         if self.todo.drawing() {
             self.repaint_for(super::super::state::TODO_FRESH, cx);
@@ -390,7 +503,6 @@ impl SessionView {
         let blocked = language::text(cx, "session.todo.blocked.prefix");
         let waiting = language::text(cx, "session.todo.waiting");
         for change in changes {
-            let weak = cx.entity().downgrade();
             let note = match change {
                 Change::Done(title) => {
                     Notification::success(title).title(format!("{done} {}", progress.label()))
@@ -401,14 +513,9 @@ impl SessionView {
                         // It waits on you: it stays until you look.
                         .autohide(false)
                 }
-            }
-            .on_click(move |_, _, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    if !this.todo.open {
-                        this.toggle_todo(cx);
-                    }
-                });
-            });
+            };
+            // A click only shows the agent: unfolding the list here left it
+            // open on every later visit to that tab.
             self.toast(note, cx);
         }
     }
@@ -563,7 +670,7 @@ impl SessionView {
                     v_flex()
                         .id("todo-line-list")
                         .size_full()
-                        .overflow_y_scroll()
+                        .scroll_y()
                         .p(rems(TODO_LIST_PAD / 16.))
                         .gap(rems(TODO_ROW_GAP / 16.))
                         .children(todo_rows(&self.todo, 0..tasks.len())),
@@ -661,7 +768,13 @@ impl SessionView {
                         .into_any_element(),
                 );
             }
-            rows.extend(window.shown.iter().map(|&i| compact_task_row(&tasks[i])));
+            rows.extend(window.shown.iter().map(|&i| {
+                PanelTaskRow {
+                    index: i,
+                    task: tasks[i].clone(),
+                }
+                .into_any_element()
+            }));
             if cut || self.todo.panel_all_tasks {
                 rows.push(
                     div()
@@ -694,6 +807,7 @@ impl SessionView {
                 Some(progress_bar(progress).h(px(3.))),
                 rows,
             )
+            .debug_selector(|| "todo-panel-tasks-card".into())
         });
         let helpers = self.helpers_visible().then(|| {
             let (active, rows) = self.helper_rows();
@@ -821,23 +935,27 @@ impl SessionView {
         });
         Some(
             v_flex()
-                .id("todo-panel-list")
                 .debug_selector(|| "todo-panel".into())
                 .when(floats, |d| d.absolute().top_0().right_0().bottom_0())
                 .flex_none()
                 .w(rems(PANEL_W / 16.))
                 .h_full()
-                .overflow_y_scroll()
-                .py_3()
-                // Clear of the conversation's scroll rail, whose ticks sit
-                // on its right edge.
-                .pl_3()
-                .pr_3()
-                // One floating card per section, separated by space.
-                .gap_3()
-                .children(tasks)
-                .children(helpers)
-                .children(jobs)
+                .child(
+                    v_flex()
+                        .id("todo-panel-list")
+                        .size_full()
+                        .scroll_y()
+                        .py_3()
+                        // Clear of the conversation's scroll rail, whose ticks
+                        // sit on its right edge.
+                        .pl_3()
+                        .pr_3()
+                        // One floating card per section, separated by space.
+                        .gap_3()
+                        .children(tasks)
+                        .children(helpers)
+                        .children(jobs),
+                )
                 .with_animation(
                     "todo-panel-in",
                     Animation::new(Duration::from_millis(280)),
@@ -851,7 +969,12 @@ impl SessionView {
     }
 
     /// "Show 3 more" / "Show less" under a panel section.
-    fn panel_more(&self, hidden: usize, all: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn panel_more(
+        &self,
+        hidden: usize,
+        all: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let more = if all {
             language::text(cx, "session.todo.show_less")
         } else {
@@ -909,7 +1032,9 @@ impl SessionView {
             v_flex()
                 .debug_selector(|| "todo-card".into())
                 .w_full()
-                .max_w(rems(720. / 16.))
+                .when_some(super::super::chat_width::cap(720., cx), |d, max| {
+                    d.max_w(max)
+                })
                 .mb_2()
                 .p_3()
                 .gap_2()
@@ -928,7 +1053,7 @@ impl SessionView {
                     v_flex()
                         .id("todo-card-list")
                         .max_h(rems(TODO_MAX_BODY / 16.))
-                        .overflow_y_scroll()
+                        .scroll_y()
                         .gap(rems(TODO_ROW_GAP / 16.))
                         .children(todo_rows(&self.todo, range)),
                 )
@@ -1051,7 +1176,7 @@ impl SessionView {
                     v_flex()
                         .id("todo-corner-list")
                         .size_full()
-                        .overflow_y_scroll()
+                        .scroll_y()
                         .pt_2()
                         .gap(rems(TODO_ROW_GAP / 16.))
                         .children(todo_rows(&self.todo, 0..tasks.len())),
@@ -1295,7 +1420,7 @@ impl SessionView {
                             v_flex()
                                 .id("todo-drawer-list")
                                 .h(rems((content + DRAWER_TUCK) / 16.))
-                                .overflow_y_scroll()
+                                .scroll_y()
                                 .px(rems(TODO_LIST_PAD / 16.))
                                 .pb(rems(DRAWER_TUCK / 16.))
                                 .gap(rems(TODO_ROW_GAP / 16.))

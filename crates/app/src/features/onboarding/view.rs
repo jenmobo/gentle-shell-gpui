@@ -1,22 +1,26 @@
 //! Render: the hero, the grouped checklist rows with their install log, the
 //! footer (or the embedded bar in Configuration) and the pixel rose.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::checks::{Tone, all_set, install_plan, is_ok, required_ok, status_text, tone};
+use super::checks::{Tone, all_set, install_plan, is_ok, log_text, required_ok, status_text, tone};
 use super::{Mode, OnboardingEvent, OnboardingView};
 use crate::features::setup::{Check, Fix, Need, Status};
 use crate::shared::banner::pixel_rose;
 use crate::shared::language;
 use crate::shared::ui;
+use crate::shared::ui::ScrollArea as _;
 
 /// Install output lines a running row shows.
 const LOG_LINES: usize = 8;
+/// Tallest the log grows (px at 100 %) before it scrolls.
+const LOG_MAX_HEIGHT: f32 = 200.;
 
 impl OnboardingView {
     fn render_hero(&self, cx: &App) -> Div {
@@ -198,9 +202,11 @@ impl OnboardingView {
         }
     }
 
-    /// The tail of `check`'s install output (`lines` at most) and its
-    /// failure, while it installs (until the look after it lands) or after
-    /// it failed; `None` otherwise.
+    /// `check`'s install output and its failure, while it installs (until
+    /// the look after it lands) or after it failed; `None` otherwise.
+    /// Running, it shows the tail (`lines` at most); failed, all of it,
+    /// scrolled to the end, with "Copy log". Lines wrap: an error's cause
+    /// often sits at the end of a long one.
     pub(super) fn render_log(&self, check: &Check, lines: usize, cx: &App) -> Option<Div> {
         let mine = self.in_progress(check.id);
         let failure = self
@@ -210,8 +216,23 @@ impl OnboardingView {
             .map(|(_, message)| message.clone());
         let show_log = self.log_for == Some(check.id) && (mine || failure.is_some());
         show_log.then(|| {
-            let start = self.log.len().saturating_sub(lines);
-            v_flex()
+            let start = if failure.is_some() {
+                0
+            } else {
+                self.log.len().saturating_sub(lines)
+            };
+            let copy = failure.as_deref().map(|message| {
+                let text = log_text(&self.log, message);
+                ActionButton::new("onboarding-log-copy")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(IconName::Copy))
+                    .label(language::text(cx, "onboarding.log.copy"))
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    })
+            });
+            let log = v_flex()
                 .px_3()
                 .py_2()
                 .gap_0p5()
@@ -226,14 +247,31 @@ impl OnboardingView {
                             .child(language::text(cx, "onboarding.log.starting")),
                     )
                 })
-                .children(
-                    self.log[start..]
-                        .iter()
-                        .map(|line| div().text_color(ui::muted()).truncate().child(line.clone())),
-                )
+                .when(start < self.log.len(), |d| {
+                    d.child(
+                        div()
+                            .relative()
+                            .child(
+                                v_flex()
+                                    .id("onboarding-log")
+                                    .max_h(rems(LOG_MAX_HEIGHT / 16.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.log_scroll)
+                                    .gap_0p5()
+                                    .children(self.log[start..].iter().map(|line| {
+                                        div().text_color(ui::muted()).child(line.clone())
+                                    })),
+                            )
+                            .vertical_scrollbar(&self.log_scroll),
+                    )
+                })
                 .when_some(failure, |d, message| {
                     d.child(div().text_color(ui::danger()).child(message))
-                })
+                });
+            v_flex()
+                .gap_1()
+                .child(log)
+                .when_some(copy, |d, copy| d.child(h_flex().justify_end().child(copy)))
         })
     }
 
@@ -244,14 +282,14 @@ impl OnboardingView {
         check: &Check,
         index: usize,
         cx: &mut Context<Self>,
-    ) -> Option<Button> {
+    ) -> Option<ActionButton> {
         let busy = self.busy();
         let mine = self.in_progress(check.id);
         let id = check.id;
         (!is_ok(check))
             .then(|| match &check.fix {
                 Fix::Auto => {
-                    let button = Button::new(("onboarding-install", index))
+                    let button = ActionButton::new(("onboarding-install", index))
                         .small()
                         .icon(Icon::new(match check.status {
                             Status::Failed(_) => IconName::RefreshCw,
@@ -271,15 +309,14 @@ impl OnboardingView {
                     Some(if check.need == Need::Required {
                         button.primary()
                     } else {
-                        button.ghost()
+                        button.secondary()
                     })
                 }
                 Fix::Terminal(command) => {
                     let command = command.clone();
                     Some(
-                        Button::new(("onboarding-terminal", index))
+                        ActionButton::new(("onboarding-terminal", index))
                             .small()
-                            .ghost()
                             .icon(Icon::new(IconName::SquareTerminal))
                             .label(language::text(cx, "onboarding.action.terminal"))
                             .tooltip(command.clone())
@@ -290,7 +327,7 @@ impl OnboardingView {
                     )
                 }
                 Fix::SignIn => Some(
-                    Button::new(("onboarding-sign-in", index))
+                    ActionButton::new(("onboarding-sign-in", index))
                         .small()
                         .primary()
                         .icon(Icon::new(IconName::KeyRound))
@@ -311,7 +348,6 @@ impl OnboardingView {
         for (need, label) in [
             (Need::Required, "onboarding.group.required"),
             (Need::Recommended, "onboarding.group.recommended"),
-            (Need::Optional, "onboarding.group.optional"),
         ] {
             let group: Vec<&Check> = checks.iter().filter(|c| c.need == need).collect();
             if group.is_empty() {
@@ -352,9 +388,8 @@ impl OnboardingView {
             .py_4()
             .gap_2()
             .child(
-                Button::new("onboarding-recheck")
+                ActionButton::new("onboarding-recheck")
                     .small()
-                    .ghost()
                     .icon(Icon::new(IconName::RefreshCw))
                     .label(language::text(cx, "onboarding.footer.check_again"))
                     .loading(self.checking)
@@ -364,9 +399,8 @@ impl OnboardingView {
             .child(div().flex_1())
             .when(!ready, |d| {
                 d.child(
-                    Button::new("onboarding-skip")
+                    ActionButton::new("onboarding-skip")
                         .small()
-                        .ghost()
                         .label(language::text(cx, "onboarding.footer.skip"))
                         .disabled(busy)
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(OnboardingEvent::Close))),
@@ -374,7 +408,7 @@ impl OnboardingView {
             })
             .when(!plan.is_empty() || busy, |d| {
                 d.child(
-                    Button::new("onboarding-install-all")
+                    ActionButton::new("onboarding-install-all")
                         .small()
                         .primary()
                         .icon(Icon::new(IconName::ArrowDown))
@@ -392,7 +426,7 @@ impl OnboardingView {
                 )
             })
             .child({
-                let button = Button::new("onboarding-continue")
+                let button = ActionButton::new("onboarding-continue")
                     .small()
                     .icon(Icon::new(IconName::ArrowRight))
                     .label(language::text(cx, "onboarding.footer.continue"))
@@ -401,7 +435,7 @@ impl OnboardingView {
                 if plan.is_empty() && !busy {
                     button.primary()
                 } else {
-                    button.ghost()
+                    button.secondary()
                 }
             })
     }
@@ -420,9 +454,8 @@ impl OnboardingView {
             })
             .child(div().flex_1())
             .child(
-                Button::new("setup-recheck")
+                ActionButton::new("setup-recheck")
                     .small()
-                    .ghost()
                     .icon(Icon::new(IconName::RefreshCw))
                     .label(language::text(cx, "onboarding.footer.check_again"))
                     .loading(self.checking)
@@ -431,7 +464,7 @@ impl OnboardingView {
             )
             .when(!plan.is_empty() || busy, |d| {
                 d.child(
-                    Button::new("setup-install-all")
+                    ActionButton::new("setup-install-all")
                         .small()
                         .primary()
                         .icon(Icon::new(IconName::ArrowDown))
@@ -490,14 +523,14 @@ impl Render for OnboardingView {
                             .id("onboarding-body")
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
+                            .scroll_y()
                             .child(self.render_hero(cx))
                             .child(body),
                     )
                     .child(self.render_footer(cx))
                     .child(
                         h_flex().absolute().top_3().right_3().gap_2().child(
-                            Button::new("onboarding-close")
+                            ActionButton::new("onboarding-close")
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))

@@ -117,35 +117,10 @@ impl Workspace {
                 cx,
                 "workspace.sidebar.workspaces",
             )))
-            .child(Self::new_workspace_button(
-                "sidebar-new-workspace",
-                IconName::FolderPlus,
-                cx,
-            ))
-    }
-
-    pub(super) fn global_activity_row(&self, cx: &App) -> Div {
-        let mut total = Activity::default();
-        for space in &self.spaces {
-            let activity = self.space_activity(space);
-            total.working += activity.working;
-            total.needs_you += activity.needs_you;
-        }
-        h_flex()
-            .px_3()
-            .py_1()
-            .gap_2()
-            .text_xs()
-            .child(div().text_color(ui::accent()).child(format!(
-                "{} {}",
-                total.working,
-                language::text(cx, "workspace.sidebar.running")
-            )))
-            .child(div().text_color(ui::warning()).child(format!(
-                "{} {}",
-                total.needs_you,
-                language::text(cx, "workspace.sidebar.waiting")
-            )))
+            .child(
+                Self::new_workspace_button("sidebar-new-workspace", IconName::FolderPlus, cx)
+                    .debug_selector(|| "sidebar-new-workspace".into()),
+            )
     }
 
     /// The row a search with no match leaves, at `indent`.
@@ -187,6 +162,7 @@ impl Workspace {
             )))
             .group("sidebar-tab")
             .relative()
+            .child(self.track_tab_row(tab.id, TabListKind::Accordion))
             .flex_none()
             .w_full()
             .h(rems(ROW / 16.))
@@ -201,7 +177,7 @@ impl Workspace {
             .when(selected, |d| d.border_color(ui::petal().opacity(0.45)))
             .when(self.is_tab_highlighted(tab.id), |d| {
                 d.bg(ui::petal().opacity(0.18))
-                    .child(self.reveal_highlight())
+                    .child(self.reveal_highlight(tab.space))
             })
             .when(!tab.shown && !selected, |d| {
                 d.hover(|s| s.bg(ui::surface_hover()))
@@ -454,9 +430,7 @@ impl Workspace {
                         !self.renaming_workspace(index, WorkspaceMenuSource::SidebarRow),
                         |d| {
                             d.on_click(cx.listener(move |this, _, window, cx| {
-                                if this.current != index {
-                                    this.switch_workspace(index, window, cx);
-                                }
+                                this.select_workspace(index, window, cx)
                             }))
                         },
                     )

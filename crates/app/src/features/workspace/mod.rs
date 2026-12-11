@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
@@ -32,7 +32,7 @@ use crate::features::profiles::{ModelChoice, ProfilesEvent, ProfilesView};
 use crate::features::providers::{ProvidersEvent, ProvidersView};
 use crate::features::review::{ReviewEvent, ReviewView};
 use crate::features::session::{AgentsTab, ForkEvent, ForkView, SessionEvent, SessionView};
-use crate::features::sessions::{SessionsEvent, SessionsView};
+use crate::features::sessions::{OpenTab, SessionsEvent, SessionsView};
 use crate::features::settings::{SettingsEvent, SettingsView};
 use crate::features::tower::TowerView;
 use crate::features::usage::{UsageEvent, UsageView};
@@ -51,8 +51,10 @@ use gentle_core::commands::Screen;
 
 mod actions;
 mod badge;
+mod browser_pane;
 mod closed;
 mod commands;
+mod floating_terminal;
 pub(crate) mod last_tab;
 mod layout;
 mod leader;
@@ -61,6 +63,7 @@ mod overlays;
 mod panes;
 mod persistence;
 mod quit;
+pub(crate) mod remote_close;
 mod render;
 mod responsive;
 mod right_sidebar;
@@ -69,10 +72,15 @@ mod sidebar_motion;
 pub mod sidebars;
 mod spaces;
 mod stages;
+pub(crate) mod tab_order;
 mod tab_panel;
 mod tabs;
 mod view;
 mod which_key;
+#[cfg(test)]
+pub(crate) use view::tests::isolated as isolate_test_homes;
+#[cfg(all(test, unix))]
+pub(crate) use view::tests::{isolated_with_shell, settings_capture_window};
 
 use menu::{OpenMenu, WorkspaceRename};
 
@@ -88,12 +96,14 @@ actions!(
     [
         NewTab,
         NewTerminalTab,
+        ToggleFloatingTerminal,
         NewCanvasTab,
         CloseTab,
         NextTab,
         PrevTab,
         SplitRight,
         TilePane,
+        TogglePaneZoom,
         SplitDown,
         NewAgentPane,
         NewTerminalPane,
@@ -195,7 +205,9 @@ struct Pane {
     session: Option<Entity<SessionView>>,
     /// Folder of a terminal; parent folder of a file.
     cwd: PathBuf,
-    /// The file a file pane shows.
+    /// The file of this computer's a file pane shows; `None` for another
+    /// machine's diff or file ([`Pane::machine_folder`]), whose path isn't
+    /// one here.
     path: Option<PathBuf>,
     /// Last conversation file seen, to save when it changes.
     session_file: Option<PathBuf>,
@@ -216,6 +228,34 @@ struct Pane {
 }
 
 impl Pane {
+    fn terminal_view(&self) -> Option<Entity<crate::features::terminal::TerminalView>> {
+        (self.item.kind == PaneKind::Terminal)
+            .then(|| self.item.view.clone().downcast().ok())
+            .flatten()
+    }
+
+    /// The folder on another machine a diff pane reads
+    /// ([`Workspace::on_open_machine_diff`]), a file pane was opened from
+    /// ([`Workspace::on_open_machine_file`]) or a shell of that machine runs
+    /// in (as the machine listed it); `None` for every other pane.
+    fn machine_folder(&self, cx: &App) -> Option<crate::features::git::Folder> {
+        if let Some(view) = self.terminal_view() {
+            let view = view.read(cx);
+            let (machine, id) = view.relay_terminal()?;
+            return crate::features::remote::terminal_folder(machine, id, cx);
+        }
+        let view = (self.item.kind == PaneKind::File)
+            .then(|| {
+                self.item
+                    .view
+                    .clone()
+                    .downcast::<crate::features::files::FileView>()
+                    .ok()
+            })
+            .flatten()?;
+        view.read(cx).machine_folder().cloned()
+    }
+
     /// Re-read the title and activity; whether any changed.
     fn sync_chrome(&mut self, cx: &App) -> bool {
         let title = (self.item.title)(cx);
@@ -242,6 +282,8 @@ pub(super) enum TabState {
     Built {
         tree: PaneTree<PaneId>,
         focused: PaneId,
+        // Presentation only; the tree and all of its live panes stay in place.
+        zoomed: bool,
     },
 }
 
@@ -271,6 +313,17 @@ impl TabState {
         match self {
             TabState::Built { focused, .. } => Some(*focused),
             TabState::Unbuilt(_) => None,
+        }
+    }
+
+    fn zoomed_pane(&self) -> Option<PaneId> {
+        match self {
+            Self::Built {
+                zoomed: true,
+                focused,
+                ..
+            } => Some(*focused),
+            _ => None,
         }
     }
 
@@ -305,11 +358,20 @@ impl TabState {
     }
 
     pub(super) fn set_built(&mut self, tree: PaneTree<PaneId>, focused: PaneId) {
-        *self = TabState::Built { tree, focused };
+        *self = TabState::Built {
+            tree,
+            focused,
+            zoomed: false,
+        };
     }
 
     pub(super) fn set_focused(&mut self, pane: PaneId) {
-        if let TabState::Built { focused, .. } = self {
+        if let TabState::Built {
+            focused, zoomed, ..
+        } = self
+            && *focused != pane
+        {
+            *zoomed = false;
             *focused = pane;
         }
     }
@@ -318,13 +380,21 @@ impl TabState {
     /// goes to the pane before it when it had focus. `false` when it isn't
     /// here or is the only pane.
     pub(super) fn remove_pane(&mut self, pane: &PaneId) -> bool {
-        let TabState::Built { tree, focused } = self else {
+        let TabState::Built {
+            tree,
+            focused,
+            zoomed,
+        } = self
+        else {
             return false;
         };
         let next = tree.focus_after_close(pane);
         let Some(rest) = tree.clone().without(pane).filter(|_| tree.contains(pane)) else {
             return false;
         };
+        if *focused == *pane || matches!(rest, PaneTree::Leaf(_)) {
+            *zoomed = false;
+        }
         *tree = rest;
         if *focused == *pane
             && let Some(next) = next
@@ -506,6 +576,7 @@ pub struct Workspace {
     panes: HashMap<PaneId, Pane>,
     next_id: usize,
     overlay: Option<(Overlay, Subscription)>,
+    floating_terminal: Option<floating_terminal::FloatingTerminal>,
     /// Agent panes last told their web views may show (see
     /// `sync_web_views`).
     web_shown: std::collections::HashSet<PaneId>,
@@ -522,7 +593,10 @@ pub struct Workspace {
         Subscription,
     )>,
     sidebar_history_active: bool,
-    sidebar_history: Option<(PathBuf, Entity<crate::features::history::HistoryView>)>,
+    sidebar_history: Option<(
+        crate::features::git::Folder,
+        Entity<crate::features::history::HistoryView>,
+    )>,
     sidebar_visible: bool,
     layout_profiles: LayoutProfiles,
     tabs_sidebar_motion: sidebar_motion::SidebarMotion,
@@ -537,6 +611,9 @@ pub struct Workspace {
     files_sidebar_width: f32,
     /// The workspace whose badge picker is open, and where it opened.
     badge_picker: Option<(usize, Point<Pixels>)>,
+    /// The sidebar's bots: which show their assignments, what is being
+    /// typed or started, and their sheets.
+    bots: crate::features::bots::Bots,
     /// A right-click context menu owned by the workspace so its open state
     /// can suppress tooltips and hide native web views under it.
     open_menu: Option<OpenMenu>,
@@ -574,14 +651,14 @@ pub struct Workspace {
     browser_dock_drag: Option<(f32, f32, f32)>,
     /// The conversation's width as last laid out, and the docked browser
     /// column's as last drawn: together, the room the column may take from.
-    browser_dock_room: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
+    browser_dock_room: Rc<stages::BrowserDockRoom>,
     /// The welcome screen, kept while its "Sign in" shows Providers so closing
     /// Providers returns to it.
     resume_welcome: Option<Entity<WelcomeView>>,
     /// While a pane is dragged: the pane under the pointer and where it would
     /// land there.
     drop_hint: Option<(PaneId, DropZone)>,
-    /// Sticky pane mode: hjkl/HJKL/v/s/x act on panes and other keys are
+    /// Sticky pane mode: hjkl/HJKL/v/s/x/z act on panes and other keys are
     /// swallowed until Esc or Enter.
     pane_mode: bool,
     /// Holds keyboard focus during pane mode: it has no input handler (no IME)
@@ -590,6 +667,14 @@ pub struct Workspace {
     pane_mode_focus: FocusHandle,
     /// The leader guide, pending until a choice, from whatever focus opened it.
     leader: Option<(Option<FocusHandle>, LeaderSelection)>,
+    /// The machine selected in the sidebar's Machines (its key): ⌘O browses
+    /// its folders instead of this computer's.
+    selected_machine: Option<String>,
+    /// A folder of another machine picked in its explorer (⌘O or the Files
+    /// header) for a tab working there, by tab id: that tab's Files and Git
+    /// show it instead of its own folder there while its focus is on that
+    /// machine, until it closes or another folder is picked.
+    tab_remote_roots: HashMap<usize, crate::features::git::Folder>,
     /// The which-key panel for a sequence GPUI holds pending (`gg`); the
     /// leader and pane mode draw their own.
     which_key: Option<which_key::WhichKey>,
@@ -618,11 +703,27 @@ pub struct Workspace {
     /// hiding it can hand focus back to the active pane whatever view inside
     /// it held the keyboard.
     right_sidebar_focus: gpui_kit::FocusHandle,
+    /// Each tab's opening and activity stamps, by tab id ([`tab_order`]).
+    tab_stamps: HashMap<usize, workspaces::TabStamps>,
+    /// The latest stamp given, so the next is always later.
+    last_stamp: u64,
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
 
 impl Workspace {
+    /// A screen's field that took the keyboard can vanish when it closes
+    /// (Profiles' model search when its picker closes, its name field):
+    /// nothing in the window has focus then, so the screen's own handle takes
+    /// the keyboard back and Esc still reaches CloseOverlay.
+    fn watch_lost_focus(window: &mut Window, cx: &mut Context<Self>) -> Subscription {
+        cx.on_focus_lost(window, |this, window, cx| {
+            if this.overlay.is_some() {
+                this.focus.focus(window, cx);
+            }
+        })
+    }
+
     /// Restores the saved workspaces. `folder` (the command-line argument)
     /// selects the workspace rooted there, creating it when new; `prompt`
     /// opens in a new agent tab.
@@ -684,6 +785,8 @@ impl Workspace {
             cx.observe_global::<crate::features::app_update::AppUpdate>(|_, cx| cx.notify()),
             // The water reminder paints over the window while it shows.
             cx.observe_global::<crate::features::hydration::Hydration>(|_, cx| cx.notify()),
+            // The tab order chosen in Configuration redraws the tab lists.
+            cx.observe_global::<tab_order::Choice>(|_, cx| cx.notify()),
             // A language chosen later is read again where the tab bar kept what
             // it last read (a title, a brief, the tab search's prompt): the
             // title poll would get to the titles a second later, and the
@@ -693,15 +796,24 @@ impl Workspace {
                 this.refresh_language(window, cx)
             }),
             // Keep a multi-stage grid filling the window as it resizes. A
-            // lone card keeps whatever size the user gave it.
-            cx.observe_window_bounds(window, |this, window, cx| {
-                if this.floating_stages(cx) >= 2 {
-                    this.tile_stages(window, cx);
-                }
-                // Responsive sidebar widths depend on the viewport, even
-                // when no floating stages are present.
-                cx.notify();
-            }),
+            // lone card keeps whatever size the user gave it. Dragging the
+            // window only moves it: nothing to lay out again (the drag
+            // reports every step, and GPUI already redraws for each).
+            {
+                let laid_out = std::cell::Cell::new(None);
+                cx.observe_window_bounds(window, move |this, window, cx| {
+                    let size = (window.viewport_size(), window.scale_factor());
+                    if laid_out.replace(Some(size)) == Some(size) {
+                        return;
+                    }
+                    if this.floating_stages(cx) >= 2 {
+                        this.tile_stages(window, cx);
+                    }
+                    // Responsive sidebar widths depend on the viewport, even
+                    // when no floating stages are present.
+                    cx.notify();
+                })
+            },
             // The ♪ button's look follows the player; the player's own panel
             // redraws itself (its spectrum) without redrawing the window.
             cx.subscribe(&music, |_, _, _: &MusicChanged, cx| cx.notify()),
@@ -722,6 +834,7 @@ impl Workspace {
             }),
         );
         lifecycle.push(leader::watch_leader_keys(cx.weak_entity(), cx));
+        lifecycle.push(Self::watch_lost_focus(window, cx));
         // The which-key panel follows the window's pending key sequence.
         lifecycle.push(cx.observe_pending_input(window, |this, window, cx| {
             let hint = which_key::pending_hint(window, cx);
@@ -735,7 +848,10 @@ impl Workspace {
             spaces,
             panes: HashMap::new(),
             next_id: 0,
+            tab_stamps: HashMap::new(),
+            last_stamp: 0,
             overlay: None,
+            floating_terminal: None,
             web_shown: Default::default(),
             sidebar: None,
             sidebar_cwd: None,
@@ -759,6 +875,7 @@ impl Workspace {
                 presentation.files_width,
             ),
             badge_picker: None,
+            bots: Default::default(),
             open_menu: None,
             workspace_rename: None,
             tab_selection: None,
@@ -779,6 +896,8 @@ impl Workspace {
             pane_mode: false,
             pane_mode_focus: cx.focus_handle(),
             leader: None,
+            selected_machine: None,
+            tab_remote_roots: HashMap::new(),
             which_key: None,
             tab_list: sidebars::TabList::new(cx),
             closed: Vec::new(),
@@ -806,10 +925,14 @@ impl Workspace {
         for (index, (tabs, active)) in restored.into_iter().enumerate() {
             let tabs: Vec<Tab> = tabs
                 .into_iter()
-                .map(|saved| Tab {
-                    id: this.alloc_id(),
-                    pinned: saved.pinned,
-                    state: TabState::Unbuilt(saved),
+                .map(|saved| {
+                    let id = this.alloc_id();
+                    this.restore_tab_stamps(id, saved.stamps);
+                    Tab {
+                        id,
+                        pinned: saved.pinned,
+                        state: TabState::Unbuilt(saved),
+                    }
                 })
                 .collect();
             let space = &mut this.spaces[index];
@@ -953,7 +1076,7 @@ impl Workspace {
         if self.sidebar_memory_active {
             self.ensure_sidebar_memory(window, cx);
         } else if self.sidebar_history_active {
-            self.ensure_sidebar_history(self.root(), window, cx);
+            self.ensure_sidebar_history(self.history_folder(cx), window, cx);
         } else if self.sidebar_agents_active {
             self.ensure_sidebar_agents(window, cx);
         }
@@ -965,16 +1088,68 @@ impl Workspace {
     /// changed): a tab working in another worktree of the root's repository
     /// shows that worktree. Runs on render, which every focus change brings;
     /// git only runs once the folder differs.
+    /// A tab following another machine's session whose server runs git
+    /// shows its Changes and Branches there instead; its Files list its
+    /// folder there, read-only, when that server reads files, and say why
+    /// they don't otherwise. Files there without git there: Files list and
+    /// only Git says why it shows nothing.
     pub(super) fn sync_sidebar_cwd(&mut self, cx: &mut App) {
+        self.follow_focused_shell(cx);
         let Some(sidebar) = self.sidebar.clone() else {
             return;
         };
+        let files = self.focused_remote_files(cx);
+        let (unavailable, there) = match self.focused_remote_git(cx) {
+            None => (None, None),
+            Some(Ok(folder)) if files.is_some() => (None, Some(folder)),
+            Some(Ok(folder)) => {
+                let machine = folder.machine().map_or("", |machine| machine.name());
+                let memory = self.focused_remote_memory(cx).is_some();
+                let reason = crate::features::remote::git_only(machine, memory, cx);
+                (Some(reason), Some(folder))
+            }
+            Some(Err(reason)) => match &files {
+                Some(folder) => {
+                    let machine = folder.machine().map_or("", |machine| machine.name());
+                    (Some(crate::features::remote::files_only(machine, cx)), None)
+                }
+                None => (Some(reason), None),
+            },
+        };
+        let remote_git = there.is_some();
+        sidebar.update(cx, |tree, cx| {
+            tree.set_unavailable(unavailable, cx);
+            tree.follow_remote(there, cx);
+            tree.follow_files(files, cx);
+        });
+        if remote_git {
+            // Back on a tab here, Changes and Branches follow it again.
+            self.sidebar_cwd = None;
+            return;
+        }
         let cwd = self.active_cwd(cx);
         if self.sidebar_cwd.as_ref() == Some(&cwd) {
             return;
         }
         self.sidebar_cwd = Some(cwd.clone());
         sidebar.update(cx, |tree, cx| tree.follow_cwd(cwd, cx));
+    }
+
+    /// A focused shell of another machine: ask that machine where its
+    /// shells are now once one wrote (a `cd`), at most once a second
+    /// ([`crate::features::remote::follow_shell_folders`]); the answer
+    /// redraws, and the docked panels follow. A shell of this computer needs
+    /// nothing here: it reads its folder when it writes or gains focus, and
+    /// its pane syncs the docked panels then ([`Self::pane_cwd`]).
+    fn follow_focused_shell(&self, cx: &mut App) {
+        let machine = self
+            .focused_pane()
+            .and_then(|id| self.panes.get(&id))
+            .and_then(Pane::terminal_view)
+            .and_then(|view| view.read(cx).relay_machine().map(str::to_owned));
+        if let Some(machine) = machine {
+            crate::features::remote::follow_shell_folders(&machine, cx);
+        }
     }
 
     /// The shown workspace's root folder; the launch folder (where the
@@ -988,6 +1163,26 @@ impl Workspace {
     pub fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab().is_none() {
             self.open_tab(PaneKind::File, path, None, None, window, cx);
+            return;
+        }
+        if let Some(pane) = self
+            .tab()
+            .and_then(|tab| tab.built_tree())
+            .and_then(|tree| {
+                tree.leaves().into_iter().find(|id| {
+                    self.panes.get(id).is_some_and(|pane| {
+                        pane.item.kind == PaneKind::File
+                            && pane.path.as_ref() == Some(&path)
+                            && pane
+                                .item
+                                .unsaved
+                                .as_ref()
+                                .is_some_and(|unsaved| unsaved(cx))
+                    })
+                })
+            })
+        {
+            self.focus_pane(pane, window, cx);
             return;
         }
         if let Some(pane) = self.new_pane(PaneKind::File, path, None, None, window, cx) {
@@ -1040,7 +1235,7 @@ impl Workspace {
                 self.place_preview(id, window, cx);
             }
         } else {
-            self.show_sidebar_history(cwd, window, cx);
+            self.show_sidebar_history(crate::features::git::Folder::here(cwd), window, cx);
         }
     }
 

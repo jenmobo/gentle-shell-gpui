@@ -79,6 +79,9 @@ pub struct Field {
     pub placeholder: Option<String>,
     pub required: bool,
     pub options: Vec<Choice>,
+    /// Select, radio and multiselect: an answer of the respondent's own
+    /// besides the options (one per field). Off, only listed values pass.
+    pub custom: bool,
     /// Numbers: the value's bounds; text: its length; multiselect: how
     /// many; dates: ISO dates as text in `min_date`/`max_date`.
     pub min: Option<f64>,
@@ -98,6 +101,18 @@ pub struct Form {
     /// The answers (the agent's prefill, or what the user submitted).
     pub values: Map<String, Value>,
     pub submitted: bool,
+}
+
+/// An option's value: what the answer carries back, so it is limited like an
+/// answer ([`MAX_VALUE`]), not like an id. Options given as plain strings are
+/// their own label too, and cutting them would cut what people read.
+fn option_value(value: &Value) -> Option<String> {
+    let value = match value {
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    (!value.is_empty()).then(|| value.chars().take(MAX_VALUE).collect())
 }
 
 /// `YYYY-MM-DD` with a real month and day.
@@ -128,6 +143,56 @@ impl Field {
             .iter()
             .find(|o| o.value == value)
             .map_or(value, |o| o.label.as_str())
+    }
+
+    fn is_option(&self, value: &str) -> bool {
+        self.options.iter().any(|o| o.value == value)
+    }
+
+    /// The answer of a field taking a custom one: `chosen` (the options
+    /// picked) with `custom` typed text, which replaces a single choice and
+    /// joins a multiselect's. Blank text leaves `chosen` as it is.
+    pub fn with_custom(&self, chosen: &Value, custom: &str) -> Value {
+        let custom = custom.trim();
+        if !self.custom || custom.is_empty() {
+            return chosen.clone();
+        }
+        match self.kind {
+            FieldType::Multiselect => {
+                let mut items: Vec<Value> = chosen
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|v| v.as_str().is_some_and(|s| self.is_option(s)))
+                    .cloned()
+                    .collect();
+                items.push(json!(custom));
+                Value::Array(items)
+            }
+            _ => json!(custom),
+        }
+    }
+
+    /// `value` split into the options it picks and the custom answer it
+    /// holds (empty when none), the inverse of [`Field::with_custom`].
+    pub fn split_custom(&self, value: &Value) -> (Value, String) {
+        if !self.custom {
+            return (value.clone(), String::new());
+        }
+        match value {
+            Value::String(s) if !self.is_option(s) => (Value::Null, s.clone()),
+            Value::Array(items) => {
+                let (options, custom): (Vec<&Value>, Vec<&Value>) = items
+                    .iter()
+                    .partition(|v| v.as_str().is_some_and(|s| self.is_option(s)));
+                let custom = custom.first().and_then(|v| v.as_str()).unwrap_or_default();
+                (
+                    Value::Array(options.into_iter().cloned().collect()),
+                    custom.to_string(),
+                )
+            }
+            _ => (value.clone(), String::new()),
+        }
     }
 
     fn max_len(&self) -> usize {
@@ -197,8 +262,10 @@ impl Field {
                 let s = value
                     .as_str()
                     .ok_or_else(|| format!("{label} must be one of its options"))?;
-                if self.options.iter().any(|o| o.value == s) {
+                if self.is_option(s) {
                     Ok(json!(s))
+                } else if self.custom {
+                    Ok(json!(truncate(s.trim(), MAX_VALUE)))
                 } else {
                     Err(format!("“{s}” is not an option of {label}"))
                 }
@@ -208,22 +275,32 @@ impl Field {
                     .as_array()
                     .ok_or_else(|| format!("{label} must be a list of options"))?;
                 let mut chosen = Vec::new();
+                let mut custom: Option<String> = None;
                 for item in items {
                     let s = item.as_str().unwrap_or_default();
-                    if !self.options.iter().any(|o| o.value == s) {
+                    if self.is_option(s) {
+                        if !chosen.contains(&s) {
+                            chosen.push(s);
+                        }
+                    } else if !self.custom {
                         return Err(format!("“{s}” is not an option of {label}"));
-                    }
-                    if !chosen.contains(&s) {
-                        chosen.push(s);
+                    } else if s.trim().is_empty() {
+                        continue;
+                    } else if custom.is_some() {
+                        return Err(format!("{label} takes one answer of your own"));
+                    } else {
+                        custom = Some(truncate(s.trim(), MAX_VALUE));
                     }
                 }
-                // Options order, so the answer doesn't depend on click order.
-                let chosen: Vec<&str> = self
+                // Options order, so the answer doesn't depend on click order;
+                // the custom answer last.
+                let mut chosen: Vec<Value> = self
                     .options
                     .iter()
                     .filter(|o| chosen.contains(&o.value.as_str()))
-                    .map(|o| o.value.as_str())
+                    .map(|o| json!(o.value))
                     .collect();
+                chosen.extend(custom.map(Value::String));
                 let count = chosen.len() as f64;
                 if let Some(min) = self.min.filter(|min| count < *min) {
                     return Err(format!("{label}: choose at least {min}"));
@@ -333,8 +410,8 @@ impl Form {
                 .take(MAX_OPTIONS)
                 .filter_map(|o| {
                     let value = match o {
-                        Value::Object(_) => o.get("value").and_then(id_of),
-                        _ => id_of(o),
+                        Value::Object(_) => o.get("value").and_then(option_value),
+                        _ => option_value(o),
                     }?;
                     // Labels are questions and answers people read whole.
                     let label = text(o.get("label"), MAX_TEXT).unwrap_or_else(|| value.clone());
@@ -367,6 +444,8 @@ impl Form {
                 help: text(raw.get("help"), MAX_TEXT),
                 placeholder: text(raw.get("placeholder"), MAX_LABEL),
                 required: raw.get("required").and_then(Value::as_bool) == Some(true),
+                custom: kind.has_options()
+                    && raw.get("custom").and_then(Value::as_bool) == Some(true),
                 options,
                 min: if kind == FieldType::Date { None } else { min },
                 max: if kind == FieldType::Date { None } else { max },
@@ -520,6 +599,9 @@ impl Editable for Form {
                 if f.required {
                     map.insert("required".into(), json!(true));
                 }
+                if f.custom {
+                    map.insert("custom".into(), json!(true));
+                }
                 if !f.options.is_empty() {
                     map.insert(
                         "options".into(),
@@ -585,6 +667,7 @@ const REQUIRED: Words = Words {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::genui::diagram::MAX_ID;
     use crate::genui::edits::Edits;
 
     /// The text each key is drawn with in English: the header's words when the
@@ -650,6 +733,39 @@ mod tests {
     }
 
     #[test]
+    fn long_plain_options_are_kept_whole() {
+        // Options given as plain strings are their own value and label: past
+        // the id limit they must not be cut, collide or answer a cut text.
+        let first =
+            "Pantallas para administradores y departamentales (como los catálogos actuales)";
+        let second = "Pantallas para administradores y departamentales (como los catálogos nuevos)";
+        let form = Form::parse(&json!({"fields": [
+            {"id": "origin", "type": "radio", "label": "Origin", "options": [first, second], "default": second},
+            {"id": "fields", "type": "multiselect", "label": "Fields", "options": [first, {"value": second}]}
+        ]}))
+        .unwrap();
+        assert!(first.chars().count() > MAX_ID);
+        let origin = form.field("origin").unwrap();
+        assert_eq!(origin.options[0].value, first);
+        assert_eq!(origin.options[0].label, first);
+        assert_eq!(origin.options[1].value, second);
+        assert_eq!(origin.option_label(second), second);
+        assert_eq!(form.value("origin"), json!(second));
+        let fields = form.field("fields").unwrap();
+        assert_eq!(fields.options[1].label, second);
+        let answers = form
+            .validate(
+                &json!({"origin": first, "fields": [second, first]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+        assert_eq!(answers["origin"], json!(first));
+        assert_eq!(answers["fields"], json!([first, second]));
+    }
+
+    #[test]
     fn answers_list_each_chosen_option() {
         let f = sample();
         let regions = f.field("regions").unwrap();
@@ -664,6 +780,58 @@ mod tests {
         );
         // `display` keeps joining them for one line.
         assert_eq!(regions.display(&json!(["eu", "us"])), "eu, us");
+    }
+
+    #[test]
+    fn custom_answers_only_where_the_field_takes_them() {
+        let form = Form::parse(&json!({"fields": [
+            {"id": "db", "type": "radio", "label": "Database", "options": ["pg", "sqlite"], "custom": true},
+            {"id": "tags", "type": "multiselect", "label": "Tags", "options": ["a", "b"], "custom": true, "max": 2},
+            {"id": "env", "type": "select", "label": "Env", "options": ["prod"]},
+            {"id": "name", "label": "Name", "custom": true}
+        ]}))
+        .unwrap();
+        let (db, tags) = (form.field("db").unwrap(), form.field("tags").unwrap());
+        // Only choice fields take the flag.
+        assert!(!form.field("name").unwrap().custom);
+
+        let answer = db.with_custom(&json!("pg"), "  MariaDB ");
+        assert_eq!(db.coerce(&answer), Ok(json!("MariaDB")));
+        assert_eq!(db.display(&answer), "MariaDB");
+        assert_eq!(db.with_custom(&json!("pg"), "  "), json!("pg"));
+        assert_eq!(
+            db.split_custom(&json!("MariaDB")),
+            (Value::Null, "MariaDB".into())
+        );
+        assert_eq!(db.split_custom(&json!("pg")), (json!("pg"), String::new()));
+
+        // A multiselect's own answer goes last and counts toward `max`.
+        let answer = tags.with_custom(&json!(["b", "a"]), "mine");
+        assert_eq!(tags.coerce(&answer), Err("Tags: choose at most 2".into()));
+        let answer = tags.with_custom(&json!(["b"]), "mine");
+        assert_eq!(tags.coerce(&answer), Ok(json!(["b", "mine"])));
+        assert_eq!(tags.split_custom(&answer), (json!(["b"]), "mine".into()));
+        assert_eq!(
+            tags.coerce(&json!(["x", "y"])),
+            Err("Tags takes one answer of your own".into())
+        );
+
+        // A field without the flag stays closed to anything unlisted.
+        let values = json!({"db": "MariaDB", "tags": ["a"], "env": "dev"});
+        assert_eq!(
+            form.validate(values.as_object().unwrap()).unwrap_err(),
+            vec![("env".into(), "“dev” is not an option of Env".into())]
+        );
+        // The flag and a custom answer survive a round trip.
+        let mut submitted = form.clone();
+        submitted.values = form
+            .validate(
+                json!({"db": "MariaDB", "tags": ["a", "mine"]})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(Form::parse(&submitted.to_value()).unwrap(), submitted);
     }
 
     #[test]

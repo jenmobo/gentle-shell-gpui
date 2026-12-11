@@ -31,13 +31,16 @@ mod language;
 mod layout;
 mod loading;
 mod maestro;
+mod miniatures;
 mod models;
 mod music;
 mod navigation;
 mod notifications;
 mod packages;
 mod pages;
+mod previews;
 mod reading_desk;
+mod remote;
 mod runs_on;
 mod services;
 mod shell_config;
@@ -59,6 +62,13 @@ pub use snapshot::npm_name;
 use navigation::SettingsPage;
 use snapshot::Snapshot;
 
+/// Interactive settings tests mount the real controls and subscriptions but
+/// must not inspect the machine or start network/update checks.
+#[cfg(test)]
+pub(crate) struct InertSettingsProbes;
+#[cfg(test)]
+impl Global for InertSettingsProbes {}
+
 pub struct SettingsView {
     cwd: PathBuf,
     /// Live tab placement, read from the workspace each frame; local changes
@@ -74,6 +84,7 @@ pub struct SettingsView {
     /// controls never show a stale copy (the observer itself holds no strong
     /// reference back to the workspace).
     _workspace_sub: Subscription,
+    _capture_keys: Subscription,
     /// The two independently editable presentation presets.
     layout_profiles: LayoutProfiles,
     page: SettingsPage,
@@ -100,6 +111,8 @@ pub struct SettingsView {
     _job: Task<()>,
     /// The Appearance sliders: transparency, blur, opacity.
     glass: theme::GlassSliders,
+    /// The custom background's sliders and its last pick's note.
+    custom_background: theme::BackgroundControls,
     /// Panel borders' custom color picker.
     panel_border_color: theme::PanelBorderColor,
     /// Pending background-helper policy command and its feedback.
@@ -127,6 +140,10 @@ pub struct SettingsView {
     engram: upgrade::EngramUpdate,
     /// Theme: importing and sharing themes.
     theme_share: theme::ThemeShare,
+    /// Themes: the library's search by name, and its kind filter.
+    theme_search: Entity<InputState>,
+    _theme_search: Subscription,
+    theme_filter: theme::ThemeFilter,
     /// Fonts: the open picker, its search and cursor.
     fonts: fonts::FontsUi,
     /// Keyboard: the shortcuts list's search and key capture.
@@ -146,9 +163,14 @@ pub struct SettingsView {
     sign_ins: sign_ins::SignIns,
     /// Where agents run: this computer, a WSL distro or a command.
     runs_on: runs_on::RunsOn,
+    /// Remote access: the fields typed into and why one was refused.
+    remote: remote::RemoteUi,
     /// The anonymous-usage-telemetry consent (`get_telemetry`,
     /// `set_telemetry`), which gentle-ai owns.
     telemetry: telemetry::TelemetryUi,
+    /// Appearance › Workspace's miniatures: the measured width, the pointed
+    /// tile and the tiles' focus.
+    previews: previews::Previews,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -193,6 +215,18 @@ impl SettingsView {
                 _ => {}
             },
         );
+        let theme_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::shared::language::text(
+                cx,
+                "settings.appearance.themes.search",
+            ))
+        });
+        let theme_search_subscription =
+            cx.subscribe(&theme_search, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
         let shortcut_search = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::shared::language::text(
                 cx,
@@ -207,7 +241,20 @@ impl SettingsView {
                 }
             },
         );
-        let setup = cx.new(crate::features::onboarding::OnboardingView::embedded);
+        let setup = cx.new(|cx| {
+            #[cfg(test)]
+            if cx.has_global::<InertSettingsProbes>() {
+                return crate::features::onboarding::OnboardingView::new(
+                    Some(crate::features::onboarding::Probe {
+                        platform: String::new(),
+                        checks: Vec::new(),
+                        first_run: false,
+                    }),
+                    cx,
+                );
+            }
+            crate::features::onboarding::OnboardingView::embedded(cx)
+        });
         let setup_sub = cx.subscribe(&setup, |_, _, event, cx| {
             cx.emit(SettingsEvent::Setup(event.clone()));
         });
@@ -233,12 +280,36 @@ impl SettingsView {
             _workspace_sub: cx.observe(&workspace, |this, workspace, cx| {
                 this.sync_workspace(workspace, cx);
             }),
+            // Settings stays mounted below the floating shell. Its window-wide
+            // picker/capture shortcuts must not consume input from that shell.
+            _capture_keys: {
+                let owner = workspace.downgrade();
+                let settings = cx.weak_entity();
+                cx.intercept_keystrokes(move |event, window, cx| {
+                    if owner
+                        .upgrade()
+                        .is_none_or(|ws| ws.read(cx).floating_terminal_visible())
+                    {
+                        return;
+                    }
+                    if settings
+                        .update(cx, |s, cx| {
+                            s.capture_key(&event.keystroke, cx)
+                                || s.fonts_key(&event.keystroke, window, cx)
+                        })
+                        .unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                })
+            },
             compact_categories_open: false,
             snapshot: None,
             package,
             load: loading::SnapshotLoad::default(),
             _job: Task::ready(()),
             glass: theme::GlassSliders::new(cx),
+            custom_background: theme::BackgroundControls::new(cx),
             panel_border_color: theme::PanelBorderColor::new(window, cx),
             background: background::BackgroundUiState::default(),
             shell_update: upgrade::ShellUpdateUiState::default(),
@@ -253,6 +324,9 @@ impl SettingsView {
             browsers: browser::Browsers::default(),
             engram: upgrade::EngramUpdate::default(),
             theme_share: theme::ThemeShare::new(window, cx),
+            theme_search,
+            _theme_search: theme_search_subscription,
+            theme_filter: theme::ThemeFilter::default(),
             fonts: fonts::FontsUi::new(window, cx),
             keymap: keyboard::KeymapUi::new(window, cx),
             _session_sub: session
@@ -264,8 +338,15 @@ impl SettingsView {
             shell_status: shell_status::ShellStatusRead::default(),
             sign_ins: sign_ins::SignIns::default(),
             runs_on: runs_on::RunsOn::new(window, cx),
+            remote: remote::RemoteUi::new(window, cx),
             telemetry: telemetry::TelemetryUi::default(),
+            previews: previews::Previews::default(),
         };
+        #[cfg(test)]
+        if cx.has_global::<InertSettingsProbes>() {
+            this.snapshot = Some(Snapshot::default());
+            return this;
+        }
         // Engram updated in a terminal since the last look shows its version.
         crate::features::setup::forget_engram_version();
         this.reload(cx);
@@ -291,6 +372,9 @@ impl SettingsView {
         let shortcuts = crate::shared::language::text(cx, "settings.keyboard.search");
         self.shortcut_search
             .update(cx, |state, cx| state.set_placeholder(shortcuts, window, cx));
+        let themes = crate::shared::language::text(cx, "settings.appearance.themes.search");
+        self.theme_search
+            .update(cx, |state, cx| state.set_placeholder(themes, window, cx));
         self.fonts.refresh_placeholder(window, cx);
         self.keymap.refresh_placeholder(window, cx);
         self.bug_report.refresh_placeholder(window, cx);
@@ -335,6 +419,13 @@ impl SettingsView {
         self.setup.read(cx).usable()
     }
 
+    /// How far the body is scrolled; used by tests to check its scrollbar
+    /// moves it.
+    #[cfg(test)]
+    pub fn body_offset(&self) -> Point<Pixels> {
+        self.body_scroll.offset()
+    }
+
     /// Live panel state, read from the workspace; used by tests to verify the
     /// screen follows title-bar changes instead of caching a stale copy.
     #[cfg(test)]
@@ -352,25 +443,25 @@ impl SettingsView {
         self.tabs_sidebar_hidden
     }
 
-    /// Open on the Updates page, where this app's update is installed.
+    /// Open on Updates' app page, where this app's update is installed.
     pub fn show_updates(&mut self, cx: &mut Context<Self>) {
-        self.navigate_to(SettingsPage::Updates, cx);
+        self.navigate_to(SettingsPage::UpdatesApp, cx);
     }
 
-    /// `/hotkeys` opens the Keyboard category: the editable shortcuts and
+    /// `/hotkeys` opens Keyboard's Shortcuts: the editable shortcuts and
     /// the default shortcut reference.
     pub(crate) fn show_hotkeys(&mut self, cx: &mut Context<Self>) {
-        self.navigate_to(SettingsPage::Keyboard, cx);
+        self.navigate_to(SettingsPage::KeyboardShortcuts, cx);
     }
 
-    /// `/gentle:persona` opens the existing Agents category.
+    /// `/gentle:persona` opens Agents' Gentle AI page, where the persona is.
     pub(crate) fn show_persona(&mut self, cx: &mut Context<Self>) {
-        self.navigate_to(SettingsPage::Agents, cx);
+        self.navigate_to(SettingsPage::AgentsGentleAi, cx);
     }
 
     /// `/gentle:music` when the player is not installed or usable.
     pub(crate) fn show_music(&mut self, cx: &mut Context<Self>) {
-        self.navigate_to(SettingsPage::Integrations, cx);
+        self.navigate_to(SettingsPage::IntegrationsMusic, cx);
     }
 
     /// Reuse a single navigation path for the sidebar, compact picker and search.
@@ -381,7 +472,7 @@ impl SettingsView {
             self.page = page;
             self.body_scroll.scroll_to_item(0);
         }
-        if page == SettingsPage::Updates && self.changelog.needs_load() {
+        if page == SettingsPage::UpdatesNews && self.changelog.needs_load() {
             self.load_changelog(cx);
         }
         self.page_opened(page, cx);

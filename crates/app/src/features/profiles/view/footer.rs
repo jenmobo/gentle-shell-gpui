@@ -2,10 +2,10 @@
 //! the repository declaration, the session binding, Save, Make default and
 //! Use in this session).
 
+use crate::shared::button::ActionButton;
 use gentle_core::profiles::PinRead;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -30,6 +30,7 @@ impl ProfilesView {
                 let (icon, color) = match tone {
                     Tone::Info => (IconName::Info, ui::muted()),
                     Tone::Good => (IconName::CircleCheck, ui::success()),
+                    Tone::Warn => (IconName::TriangleAlert, ui::warning()),
                     Tone::Bad => (IconName::CircleAlert, ui::danger()),
                 };
                 d.child(
@@ -41,7 +42,16 @@ impl ProfilesView {
                         .text_xs()
                         .text_color(color)
                         .child(Icon::new(icon).xsmall().flex_shrink_0().mt(px(1.)))
-                        .child(div().flex_1().min_w_0().child(message.clone())),
+                        .child(div().flex_1().min_w_0().child(message.clone()))
+                        .when(self.sign_in, |d| {
+                            d.child(
+                                ActionButton::new("profiles-sign-in")
+                                    .small()
+                                    .icon(Icon::new(IconName::LogIn))
+                                    .label(language::text(cx, "profiles.footer.sign_in"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.press_sign_in(cx))),
+                            )
+                        }),
                 )
             })
             .child(
@@ -56,9 +66,8 @@ impl ProfilesView {
                             .gap_1()
                             .flex_wrap()
                             .child(
-                                Button::new("repo-pin")
+                                ActionButton::new("repo-pin")
                                     .small()
-                                    .ghost()
                                     .icon(Icon::new(IconName::GitBranch))
                                     .label(if pinned_here {
                                         language::text(cx, "profiles.footer.unpin_repo")
@@ -72,9 +81,8 @@ impl ProfilesView {
                                     ),
                             )
                             .child(
-                                Button::new("publish")
+                                ActionButton::new("publish")
                                     .small()
-                                    .ghost()
                                     .icon(Icon::new(IconName::Upload))
                                     .label(if declared_here {
                                         language::text(cx, "profiles.footer.unpublish")
@@ -86,9 +94,8 @@ impl ProfilesView {
                                     .on_click(cx.listener(|this, _, _, cx| this.publish(cx))),
                             )
                             .child(
-                                Button::new("clear-session")
+                                ActionButton::new("clear-session")
                                     .small()
-                                    .ghost()
                                     .icon(Icon::new(IconName::Unlink))
                                     .label(language::text(cx, "profiles.footer.clear_session"))
                                     .disabled(self.busy)
@@ -110,18 +117,16 @@ impl ProfilesView {
                                 ))
                             })
                             .child(
-                                Button::new("save")
+                                ActionButton::new("save")
                                     .small()
-                                    .ghost()
                                     .icon(Icon::new(IconName::Check))
                                     .label(language::text(cx, "profiles.footer.save"))
                                     .disabled(disabled || unsaved == 0)
                                     .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                             )
                             .child(
-                                Button::new("make-default")
+                                ActionButton::new("make-default")
                                     .small()
-                                    .ghost()
                                     .icon(Icon::new(IconName::Star))
                                     .label(language::text(cx, "profiles.footer.make_default"))
                                     .tooltip(language::text(cx, "profiles.footer.make_default_tip"))
@@ -131,9 +136,8 @@ impl ProfilesView {
                                     ),
                             )
                             .child(
-                                Button::new("footer-close")
+                                ActionButton::new("footer-close")
                                     .small()
-                                    .ghost()
                                     .icon(Icon::new(IconName::X))
                                     .label(language::text(cx, "profiles.footer.close"))
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -141,7 +145,7 @@ impl ProfilesView {
                                     })),
                             )
                             .child(
-                                Button::new("use-session")
+                                ActionButton::new("use-session")
                                     .small()
                                     .primary()
                                     .icon(Icon::new(IconName::CircleCheck))

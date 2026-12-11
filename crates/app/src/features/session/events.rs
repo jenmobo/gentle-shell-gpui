@@ -31,7 +31,7 @@ impl SessionView {
     /// repaint once.
     pub(super) fn handle_batch(
         &mut self,
-        batch: Vec<Incoming>,
+        batch: impl IntoIterator<Item = Incoming>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -91,6 +91,7 @@ impl SessionView {
             }
             Some("compaction_end") => {
                 self.usage.compacting = false;
+                self.usage.compactions += 1;
                 self.usage.context_revision = self.usage.context_revision.wrapping_add(1);
                 if event["aborted"] != true
                     && event["cancelled"] != true
@@ -112,6 +113,17 @@ impl SessionView {
                 }
                 self.refresh_stats(cx);
             }
+            Some(pi_rpc::remote::SNAPSHOT) => self.apply_snapshot(event, cx),
+            Some(pi_rpc::remote::RESOLVED) => {
+                let id = event["id"].as_str().unwrap_or_default();
+                if let Some(index) = self.extension.dialogs.iter().position(|d| d.id == id) {
+                    self.extension.dialogs.remove(index);
+                    if index == 0 {
+                        self.prepare_dialog(window, cx);
+                    }
+                }
+            }
+            Some(pi_rpc::remote::RECONNECTING) => self.reconnecting = true,
             Some("session_info_changed") => {
                 self.session_name = event["name"].as_str().map(str::to_string);
             }
@@ -177,6 +189,7 @@ impl SessionView {
             self.refresh_stats(cx);
             // A stopped turn needs no alert: the user just stopped it.
             if event["aborted"] != true {
+                cx.emit(SessionEvent::Activity);
                 let active = window.is_window_active();
                 crate::features::alerts::fire(
                     gentle_core::notifications::Alert::TurnEnded,
@@ -209,7 +222,14 @@ impl SessionView {
                         .timer(Duration::from_millis(timeout))
                         .await;
                     let _ = this.update(cx, |this, cx| {
+                        let open = this.extension.dialogs.len();
                         this.extension.dialogs.retain(|d| d.id != id);
+                        // Unanswered: Pi resolved it, and the devices hear so.
+                        if this.extension.dialogs.len() < open
+                            && let Some(link) = this.link()
+                        {
+                            link.expire_ui(&id);
+                        }
                         this.sync_chrome(cx);
                         cx.notify();
                     });
@@ -260,18 +280,15 @@ impl SessionView {
                     if let Some(capture) = &mut self.capture {
                         capture.offer(level, &message, Instant::now());
                     }
-                    // Info goes to the notification center only; warnings and
-                    // errors also toast.
-                    if level != NoticeLevel::Info && (error || self.extension.first_toast(&message))
-                    {
-                        let note = if error {
-                            Notification::error(message.clone())
-                        } else {
-                            Notification::warning(message.clone())
-                        };
-                        window.push_notification(note, cx);
+                    // Only a failure the extension cannot get past reaches
+                    // the user unasked: a toast, and a row behind the bell.
+                    // Info and warnings interrupt nothing: a running
+                    // command's result card and the usage chip carry them.
+                    if error {
+                        let note = Notification::error(message.clone());
+                        window.push_notification(Self::revealing(note, |_, _| {}, cx), cx);
+                        cx.emit(SessionEvent::Notice { level, message });
                     }
-                    cx.emit(SessionEvent::Notice { level, message });
                 }
             }
             UiMethod::SetStatus { key, text } => match text.filter(|t| !t.trim().is_empty()) {
@@ -366,7 +383,9 @@ impl SessionView {
                         self.send_desktop(sends, cx);
                     }
                     Some(desktop::permission::Report::UnsupportedMethod) => {
-                        if let Some(mode) = requested_mode {
+                        if !self.is_remote()
+                            && let Some(mode) = requested_mode
+                        {
                             self.legacy_choose_mode_deferred(mode, cx);
                             legacy_fallback = true;
                         } else {
@@ -602,30 +621,50 @@ impl SessionView {
     }
 
     /// Answer the front dialog and show the next one.
-    pub(super) fn answer_dialog(
+    pub(crate) fn answer_dialog(
         &mut self,
         answer: UiAnswer,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(dialog) = self.extension.dialogs.pop_front() else {
+        self.answer_dialog_at(0, answer, window, cx);
+    }
+
+    fn answer_dialog_at(
+        &mut self,
+        index: usize,
+        answer: UiAnswer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = self.extension.dialogs.remove(index) else {
             return;
         };
-        if let Some(process) = self.process()
-            && let Err(error) = process.respond_ui(&dialog.id, answer)
+        if let Some(link) = self.link()
+            && let Err(error) = link.respond_ui(&dialog.id, answer)
         {
             self.transcript
                 .notice(NoticeLevel::Error, format!("{error:#}"));
         }
-        self.prepare_dialog(window, cx);
+        if index == 0 {
+            self.prepare_dialog(window, cx);
+        }
         self.sync_chrome(cx);
         cx.notify();
     }
 
     pub(super) fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        // This computer's folder isn't the remote agent's: its own folder
+        // there, when its machine runs git, else nothing.
+        let cwd = match &self.remote {
+            None => git::Folder::here(&self.cwd),
+            Some(at) => match crate::features::remote::session_folder(at, cx) {
+                Some(folder) => folder,
+                None => return,
+            },
+        };
         self.git.seq += 1;
         self.git.at = Some(Instant::now());
-        let cwd = self.cwd.clone();
         cx.spawn(async move |this, cx| {
             let (snapshot, repository) = cx
                 .background_executor()
@@ -743,28 +782,38 @@ impl SessionView {
                     let _ = this.update(cx, |this, cx| this.toast(note, cx));
                 });
             }
-            DiagramEvent::OpenRef(code_ref) => match code_ref.resolve(&self.cwd) {
-                Some(path) if path.is_file() => cx.emit(SessionEvent::OpenFile {
-                    path,
-                    line: code_ref.line,
-                }),
-                Some(_) => {
-                    let text = format!(
-                        "{} {}",
-                        code_ref.path,
-                        language::text(cx, "session.events.not_in_workspace")
+            DiagramEvent::OpenRef(code_ref) => {
+                if let Some(machine) = self.remote_machine() {
+                    self.warn(
+                        crate::features::remote::conversation_only(machine),
+                        window,
+                        cx,
                     );
-                    self.warn(text, window, cx)
+                    return;
                 }
-                None => {
-                    let text = format!(
-                        "{} {}",
-                        code_ref.path,
-                        language::text(cx, "session.events.outside_workspace")
-                    );
-                    self.warn(text, window, cx)
+                match code_ref.resolve(&self.cwd) {
+                    Some(path) if path.is_file() => cx.emit(SessionEvent::OpenFile {
+                        path,
+                        line: code_ref.line,
+                    }),
+                    Some(_) => {
+                        let text = format!(
+                            "{} {}",
+                            code_ref.path,
+                            language::text(cx, "session.events.not_in_workspace")
+                        );
+                        self.warn(text, window, cx)
+                    }
+                    None => {
+                        let text = format!(
+                            "{} {}",
+                            code_ref.path,
+                            language::text(cx, "session.events.outside_workspace")
+                        );
+                        self.warn(text, window, cx)
+                    }
                 }
-            },
+            }
             DiagramEvent::Notice(Ok(text)) => {
                 window.push_notification(Notification::success(text.clone()), cx)
             }

@@ -111,8 +111,48 @@ pub fn parse_iso_ms(text: &str) -> Option<i64> {
     Some(ms - offset_s * 1000)
 }
 
-pub(super) fn local_day(ms: i64, offset_secs: i64) -> i64 {
+/// Unix milliseconds → `2024-12-03T14:35:00.000Z`, the form JavaScript's
+/// `toISOString()` writes (Pi's entry timestamps).
+pub fn format_iso_ms(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let (year, month, day) = civil_from_days(secs.div_euclid(DAY));
+    let rem = secs.rem_euclid(DAY);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / HOUR,
+        rem % HOUR / MINUTE,
+        rem % MINUTE,
+        ms.rem_euclid(1000)
+    )
+}
+
+pub fn local_day(ms: i64, offset_secs: i64) -> i64 {
     (ms.div_euclid(1000) + offset_secs).div_euclid(DAY)
+}
+
+/// The local time of day of `ms` (Unix milliseconds), `offset_secs` from
+/// UTC, on a 12-hour clock: `5:30 p.m.`, `12:05 a.m.`.
+pub fn clock(ms: i64, offset_secs: i64) -> String {
+    let time_of_day = (ms.div_euclid(1000) + offset_secs).rem_euclid(DAY);
+    let (mut hour, minute) = (time_of_day / HOUR, (time_of_day % HOUR) / MINUTE);
+    let meridiem = if hour >= 12 { "p.m." } else { "a.m." };
+    if hour >= 12 {
+        hour -= 12;
+    }
+    if hour == 0 {
+        hour = 12;
+    }
+    format!("{hour}:{minute:02} {meridiem}")
+}
+
+/// "Mar 4" in English, for the remote session status, which is not in the
+/// catalog yet; everything else draws dates with [`short_date`].
+pub fn day_label(day: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (_, month, day) = civil_from_days(day);
+    format!("{} {day}", MONTHS[(month - 1) as usize])
 }
 
 /// The twelve month names, in the catalog (`date.month.1` … `date.month.12`).
@@ -154,8 +194,22 @@ pub fn month_label(day: i64, text: &dyn Fn(&'static str) -> String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{civil_from_days, days_from_civil, month_label, parse_iso_ms, short_date};
+    use super::{
+        civil_from_days, days_from_civil, format_iso_ms, month_label, parse_iso_ms, short_date,
+    };
     use crate::usage::subscription::{format_reset, window_label};
+
+    #[test]
+    fn iso_formatting_reads_back_as_the_same_instant() {
+        assert_eq!(format_iso_ms(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(format_iso_ms(1_733_236_500_007), "2024-12-03T14:35:00.007Z");
+        // Leap day, and the last millisecond of a year.
+        assert_eq!(format_iso_ms(1_709_210_096_789), "2024-02-29T12:34:56.789Z");
+        assert_eq!(format_iso_ms(1_735_689_599_999), "2024-12-31T23:59:59.999Z");
+        for ms in [NOW, 951_782_400_000, 4_102_444_799_999] {
+            assert_eq!(parse_iso_ms(&format_iso_ms(ms)), Some(ms));
+        }
+    }
 
     const NOW: i64 = 1_762_400_000_000;
 

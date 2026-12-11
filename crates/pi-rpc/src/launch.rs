@@ -215,28 +215,56 @@ fn protected_launcher(launcher: &Path, candidates: &[PathBuf]) -> bool {
 /// the child gets the same PATH so the launcher's `#!/usr/bin/env node`
 /// resolves. gentle-ai's managed install starts its own Node instead.
 pub fn resolve_backend(cwd: &Path) -> Result<LaunchSpec> {
+    resolve_backend_with(cwd, &LaunchOptions::current())
+}
+
+/// What the app adds to every agent it starts: folders first on the PATH
+/// (its toolchain), its instructions (`--append-system-prompt`) and its Pi
+/// extensions (`--extension`). The app sets them for its own launches
+/// ([`set_extra_path`], [`set_system_prompt`], [`set_extensions`]);
+/// `gentle-shell-server` gets them with each local tab it starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchOptions {
+    pub extra_path: Vec<PathBuf>,
+    pub system_prompt: Option<PathBuf>,
+    pub extensions: Vec<PathBuf>,
+}
+
+impl LaunchOptions {
+    /// The ones set in this process.
+    pub fn current() -> Self {
+        Self {
+            extra_path: EXTRA_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            system_prompt: SYSTEM_PROMPT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            extensions: EXTENSIONS.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        }
+    }
+}
+
+/// [`resolve_backend`] with `options` instead of this process's.
+pub fn resolve_backend_with(cwd: &Path, options: &LaunchOptions) -> Result<LaunchSpec> {
+    let path = || search_path_with(&options.extra_path);
     let launcher = match chosen_launcher() {
         Some(launcher) => launcher,
-        None => find_on_path(|path| which::which_in("gentle-shell", Some(path), cwd).ok())
-            .ok_or_else(|| {
-                anyhow!(
-                    "gentle-shell was not found on your PATH.\n\
-                     Install it with `npm i -g gentle-pi`, or set GENTLE_SHELL_BIN to the launcher."
-                )
-            })?,
+        None => find_on_path_in(path, |path| {
+            which::which_in("gentle-shell", Some(path), cwd).ok()
+        })
+        .ok_or_else(|| {
+            anyhow!(
+                "gentle-shell was not found on your PATH.\n\
+                 Install it with `npm i -g gentle-pi`, or set GENTLE_SHELL_BIN to the launcher."
+            )
+        })?,
     };
-    let path = search_path();
-    let prompt = SYSTEM_PROMPT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let extensions = EXTENSIONS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Ok(launch_spec(
         launcher,
         cwd,
-        path,
-        prompt.as_deref(),
-        &extensions,
+        path(),
+        options.system_prompt.as_deref(),
+        &options.extensions,
     ))
 }
 
@@ -828,11 +856,16 @@ struct VersionKey {
 static VERSIONS: Mutex<BTreeMap<PathBuf, (VersionKey, String)>> = Mutex::new(BTreeMap::new());
 /// Held while a probe runs, so concurrent tab starts share one run.
 static VERSION_RUN: Mutex<()> = Mutex::new(());
+/// Serializes tests that assert on or clear [`VERSIONS`], so a parallel
+/// [`forget_versions`] cannot evict another test's cached entry mid-assertion.
+#[cfg(test)]
+static VERSION_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Everything `<launcher> --version` prints on stdout, cached per launcher
 /// until the launcher file (an upgrade) or the home config changes. For a
 /// self-contained or managed install that file is its `gentle-pi`'s
 /// `package.json`: an update replaces the package, not the launcher or Node.
+/// A run that failed, or printed nothing, is not a version and is not kept.
 pub fn version_output(spec: &LaunchSpec) -> Option<String> {
     let identity = spec.bundled.as_ref().map_or_else(
         || spec.program.clone(),
@@ -861,8 +894,12 @@ pub fn version_output(spec: &LaunchSpec) -> Option<String> {
     if let Some(text) = key.and_then(cached) {
         return Some(text);
     }
-    let text = run_version(spec)?;
-    if let Some(key) = key {
+    let (ran, text) = run_version(spec)?;
+    // A probe that failed, or printed nothing, is not a version: keeping it
+    // would repeat its first failure (and the setup check's refusal to
+    // install) until the app restarts, with the launcher answering fine.
+    let answered = ran && !text.trim().is_empty();
+    if let Some(key) = key.filter(|_| answered) {
         VERSIONS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -879,10 +916,10 @@ pub fn forget_versions() {
 /// How long `--version` may take: a Node start on a slow, busy machine.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn run_version(spec: &LaunchSpec) -> Option<String> {
+fn run_version(spec: &LaunchSpec) -> Option<(bool, String)> {
     let mut command = spec.launcher_command(["--version"]);
     command.stdin(Stdio::null()).stderr(Stdio::null());
-    output_within(&mut command, VERSION_TIMEOUT).map(|(_, stdout)| stdout)
+    output_within(&mut command, VERSION_TIMEOUT)
 }
 
 /// Re-run a failed version probe to capture bounded diagnostics, without
@@ -929,6 +966,30 @@ fn version_stderr_within(spec: &LaunchSpec, timeout: Duration) -> Option<String>
 /// process it left in the background may hold the pipe open for good.
 const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(200);
 
+/// Maximum time to wait out a transient `ETXTBSY` when spawning a freshly
+/// written executable while another thread forks in parallel (Linux).
+const BUSY_SPAWN_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn spawn_retrying_busy(
+    command: &mut std::process::Command,
+    deadline: std::time::Instant,
+) -> Option<std::process::Child> {
+    let retry_until = deadline.min(std::time::Instant::now() + BUSY_SPAWN_GRACE);
+    loop {
+        match command.spawn() {
+            Ok(child) => return Some(child),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && std::time::Instant::now() < retry_until =>
+            {
+                let remaining = retry_until.saturating_duration_since(std::time::Instant::now());
+                std::thread::sleep(std::time::Duration::from_millis(5).min(remaining));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Run `command` with its stdout piped and return whether it succeeded and
 /// what it printed; `None` when it can't start or outlives `timeout` (it is
 /// killed then). Stdout is read on a thread of its own, so neither a full
@@ -942,7 +1003,8 @@ pub fn output_within(
     use std::sync::mpsc::{self, RecvTimeoutError};
     use std::time::Instant;
 
-    let mut child = command.stdout(std::process::Stdio::piped()).spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    let mut child = spawn_retrying_busy(command.stdout(std::process::Stdio::piped()), deadline)?;
     // A run killed at its deadline may leave processes it started; they end
     // with the app at the latest (Windows; elsewhere a no-op).
     crate::job::contain(&child);
@@ -956,7 +1018,6 @@ pub fn output_within(
             }
         }
     });
-    let deadline = Instant::now() + timeout;
     let mut out = Vec::new();
     let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
     loop {
@@ -1130,6 +1191,14 @@ fn confirm_base(
 /// `find` on the search PATH; when it finds nothing on a saved login PATH
 /// not yet confirmed, once more on a fresh read of it.
 fn find_on_path<T>(find: impl Fn(&OsString) -> Option<T>) -> Option<T> {
+    find_on_path_in(search_path, find)
+}
+
+/// [`find_on_path`] on the PATH `path` gives.
+fn find_on_path_in<T>(
+    path: impl Fn() -> OsString,
+    find: impl Fn(&OsString) -> Option<T>,
+) -> Option<T> {
     let confirm = || {
         let file = LOGIN_PATH_FILE
             .lock()
@@ -1137,7 +1206,7 @@ fn find_on_path<T>(find: impl Fn(&OsString) -> Option<T>) -> Option<T> {
             .clone();
         confirm_base(&BASE_PATH, file, login_source(), login_path);
     };
-    retry_when_changed(search_path, confirm, find)
+    retry_when_changed(path, confirm, find)
 }
 
 /// `find` on `path()`; after a miss, `confirm` (which may read the login
@@ -1237,12 +1306,17 @@ fn merge_dirs(dirs: impl IntoIterator<Item = PathBuf>) -> Option<OsString> {
 }
 
 fn search_path() -> OsString {
-    let base = base_path();
     let extra = EXTRA_PATH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    search_path_with(&extra)
+}
+
+/// The login PATH with `extra` first.
+fn search_path_with(extra: &[PathBuf]) -> OsString {
+    let base = base_path();
     if extra.is_empty() {
         return base;
     }
-    merge_dirs(extra.into_iter().chain(std::env::split_paths(&base))).unwrap_or(base)
+    merge_dirs(extra.iter().cloned().chain(std::env::split_paths(&base))).unwrap_or(base)
 }
 
 /// What the login PATH is read from: the user's shell (`$SHELL`), or on
@@ -1489,6 +1563,47 @@ mod tests {
         let out = output_within(&mut command, std::time::Duration::from_millis(300));
         assert_eq!(out, None);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn output_within_retries_when_executable_is_briefly_busy() {
+        use std::io::Write as _;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(login_dir("busy-exec"));
+        let path = dir.0.join("probe");
+        let mut writer = std::fs::File::create(&path).unwrap();
+        writer.write_all(b"#!/bin/sh\nprintf ok\n").unwrap();
+        writer.flush().unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Hold the write descriptor open briefly on another thread to
+        // deterministically reproduce Linux's ETXTBSY race during parallel
+        // fork/exec.
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(writer);
+        });
+
+        let mut command = crate::command(&path);
+        let out = output_within(&mut command, Duration::from_secs(2));
+        holder.join().unwrap();
+        assert_eq!(out, Some((true, "ok".to_string())));
+
+        // A permanent spawn error (missing executable) must not wait for the
+        // busy-retry grace window.
+        let missing = dir.0.join("missing-binary");
+        let started = std::time::Instant::now();
+        let mut command = crate::command(&missing);
+        assert_eq!(output_within(&mut command, Duration::from_secs(2)), None);
+        assert!(started.elapsed() < BUSY_SPAWN_GRACE);
     }
 
     /// A prewarm starts the backend as a tab would, but with no session and
@@ -1835,6 +1950,9 @@ mod tests {
 
     #[test]
     fn version_is_cached_until_the_launcher_changes() {
+        let _cache_lock = VERSION_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("pi-rpc-version-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let runs = dir.join("runs");
@@ -1859,17 +1977,7 @@ mod tests {
         };
         let run_count = || std::fs::read_to_string(&runs).map_or(0, |s| s.lines().count());
 
-        // Linux refuses to run a file another thread's child still holds open
-        // for writing ("Text file busy"): another test spawning while this
-        // one wrote the script leaks the descriptor until that child execs.
-        // A refused run never starts the script and isn't cached, so retry.
-        let first = (0..50).find_map(|_| {
-            backend_version(&spec).or_else(|| {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                None
-            })
-        });
-        assert_eq!(first.as_deref(), Some("1.2.3"));
+        assert_eq!(backend_version(&spec).as_deref(), Some("1.2.3"));
         assert_eq!(
             version_output(&spec).as_deref(),
             Some("gentle-shell 1.2.3\nhome isolated /h\n")
@@ -2171,21 +2279,17 @@ mod managed_tests {
     #[test]
     fn diagnostics_survive_a_version_probe_timing_out() {
         let layout = layout("version-timeout");
-        // Sleep in the process we probe instead of busy-spinning or leaving
-        // a separate sleeper behind when output_within kills the child.
-        let (program, args) = if cfg!(windows) {
-            (
-                PathBuf::from("powershell.exe"),
-                vec![
-                    "-NoProfile".into(),
-                    "-NonInteractive".into(),
-                    "-Command".into(),
-                    // -Command consumes the remaining arguments, including
-                    // the --version appended by launcher_command.
-                    "[Console]::Error.WriteLine('broken before timeout'); Start-Sleep -Seconds 30; #"
-                        .into(),
-                ],
-            )
+        // Avoid PowerShell's .NET cold start on Windows (which can exceed the
+        // deadline under CI load before writing stderr) and busy-spinning. On
+        // Windows `cmd.exe` prints stderr right away and `ping` sleeps idle
+        // with stdout/stderr redirected to `nul` so it never holds the pipes
+        // open after `cmd.exe` is killed (`job::contain` ends it with the test
+        // binary).
+        let (program, args, cwd) = if cfg!(windows) {
+            let path = layout.dir.join("slow.cmd");
+            let script = "@echo off\r\necho broken before timeout 1>&2\r\nping -n 31 127.0.0.1 >nul 2>nul\r\n";
+            std::fs::write(&path, script).unwrap();
+            (path, Vec::new(), std::env::temp_dir())
         } else {
             (
                 PathBuf::from("/bin/sh"),
@@ -2193,13 +2297,14 @@ mod managed_tests {
                     "-c".into(),
                     "echo 'broken before timeout' >&2; exec sleep 30".into(),
                 ],
+                layout.dir.clone(),
             )
         };
         let spec = LaunchSpec {
             launcher: program.clone(),
             program,
             args,
-            cwd: layout.dir.clone(),
+            cwd,
             env: Vec::new(),
             bundled: None,
         };
@@ -2216,6 +2321,9 @@ mod managed_tests {
 
     #[test]
     fn successful_version_output_is_still_cached() {
+        let _cache_lock = VERSION_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let layout = layout("version-cache");
         let path = layout.dir.join(if cfg!(windows) {
             "working.cmd"
@@ -2257,6 +2365,61 @@ mod managed_tests {
         assert_eq!(version_output(&spec).as_deref(), Some(expected));
         assert_eq!(backend_version(&spec).as_deref(), Some("4.8.0"));
         assert_eq!(std::fs::read_to_string(runs).unwrap().lines().count(), 1);
+    }
+
+    /// A probe that failed is asked again. The launcher's `:missing` branch
+    /// exits 1 with empty stdout, and caching that as a version kept Setup
+    /// Failed, with npm refused behind it, until the app restarted.
+    #[test]
+    fn failed_version_output_is_not_cached_and_the_next_probe_answers() {
+        let _cache_lock = VERSION_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let layout = layout("version-cache-failure");
+        let path = layout.dir.join(if cfg!(windows) {
+            "missing-then-fixed.cmd"
+        } else {
+            "missing-then-fixed"
+        });
+        // The first run fails the way a launcher without an active version
+        // does; every run after it answers.
+        let answered_once = layout.dir.join("answered-once");
+        let script = if cfg!(windows) {
+            format!(
+                "@echo off\r\nif exist \"{mark}\" goto answered\r\necho x>\"{mark}\"\r\nexit /b 1\r\n:answered\r\necho gentle-shell 4.8.0\r\necho pi 1.5.2\r\n",
+                mark = answered_once.display()
+            )
+        } else {
+            format!(
+                "#!/bin/sh\nif [ -e '{mark}' ]; then\n  echo 'gentle-shell 4.8.0'\n  echo 'pi 1.5.2'\n  exit 0\nfi\n: > '{mark}'\nexit 1\n",
+                mark = answered_once.display()
+            )
+        };
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let spec = LaunchSpec {
+            program: path.clone(),
+            args: Vec::new(),
+            cwd: layout.dir.clone(),
+            env: Vec::new(),
+            launcher: path,
+            bundled: None,
+        };
+        // The failed probe still reports its stdout (Setup shows the
+        // launcher's own stderr), but it is not kept...
+        assert_eq!(version_output(&spec).as_deref(), Some(""));
+        // ...so the next check runs the launcher again and reads the version.
+        let expected = if cfg!(windows) {
+            "gentle-shell 4.8.0\r\npi 1.5.2\r\n"
+        } else {
+            "gentle-shell 4.8.0\npi 1.5.2\n"
+        };
+        assert_eq!(version_output(&spec).as_deref(), Some(expected));
+        assert_eq!(backend_version(&spec).as_deref(), Some("4.8.0"));
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! Render: the search field, category chips, grouped rows and key hints.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -154,12 +155,23 @@ impl PaletteView {
                                 .child(row.title.clone()),
                         )
                         .when(!row.meta.is_empty(), |d| {
+                            // Supplementary (a skill's source can be a long
+                            // package spec): truncated, whole in the tooltip.
+                            let meta = SharedString::from(row.meta.clone());
                             d.child(
                                 div()
-                                    .flex_none()
+                                    .id(("palette-row-meta", i))
+                                    .min_w_0()
+                                    .max_w(rems(240. / 16.))
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
                                     .text_xs()
                                     .text_color(ui::faint())
-                                    .child(row.meta.clone()),
+                                    .child(meta.clone())
+                                    .tooltip(move |window, cx| {
+                                        ui::tooltip(meta.clone()).build(window, cx)
+                                    }),
                             )
                         })
                         .children(activity)
@@ -186,7 +198,7 @@ impl PaletteView {
                         .when(selected, |d| d.visible())
                         .group_hover("palette-row", |s| s.visible())
                         .child(
-                            Button::new(("ws-rename", index))
+                            ActionButton::new(("ws-rename", index))
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::Pencil))
@@ -198,7 +210,7 @@ impl PaletteView {
                         )
                         .when(deletable, |d| {
                             d.child(
-                                Button::new(("ws-delete", index))
+                                ActionButton::new(("ws-delete", index))
                                     .ghost()
                                     .xsmall()
                                     .icon(Icon::new(IconName::X))
@@ -310,12 +322,6 @@ impl Render for PaletteView {
         if empty {
             list = list.child(self.render_empty(cx));
         }
-        let switch_keys: &[&'static str] = if cfg!(target_os = "macos") {
-            &["⌃", "⌘", "K"]
-        } else {
-            &["Ctrl", "Alt", "K"]
-        };
-
         let panel = v_flex()
             .id("palette")
             .w(rems(680. / 16.))
@@ -345,7 +351,7 @@ impl Render for PaletteView {
                             .child(Input::new(&self.query).appearance(false)),
                     )
                     .child(
-                        Button::new("palette-close")
+                        ActionButton::new("palette-close")
                             .ghost()
                             .xsmall()
                             .icon(Icon::new(IconName::X))
@@ -355,7 +361,16 @@ impl Render for PaletteView {
                     ),
             )
             .child(self.render_categories(cx))
-            .child(list)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(list)
+                    .vertical_scrollbar(&self.scroll),
+            )
             .child(
                 h_flex()
                     .h(rems(44. / 16.))
@@ -383,7 +398,7 @@ impl Render for PaletteView {
                                 language::text(cx, "palette.footer.category"),
                             ),
                             ui::hint(
-                                switch_keys.iter().map(|k| ui::kbd(*k)),
+                                self.switch_keys.iter().map(|k| ui::kbd(k.clone())),
                                 language::text(cx, "palette.footer.switch_workspaces"),
                             ),
                         ])

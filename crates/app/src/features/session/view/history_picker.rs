@@ -1,8 +1,9 @@
 //! Search the current agent's existing prompt history without sending a turn.
 
+use crate::shared::button::ActionButton;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -158,7 +159,7 @@ impl SessionView {
                         .justify_between()
                         .child(ui::section_label(section))
                         .child(
-                            Button::new("close-prompt-history")
+                            ActionButton::new("close-prompt-history")
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::X))
@@ -169,14 +170,22 @@ impl SessionView {
                 )
                 .child(ui::search_well(&self.history_search))
                 .child(
-                    v_flex()
-                        .id("prompt-history-results")
-                        .w_full()
+                    div()
+                        .relative()
                         .min_h_0()
-                        .max_h(rems(240. / 16.))
-                        .overflow_y_scroll()
-                        .track_scroll(&self.live.history_scroll)
-                        .children(rows),
+                        .flex()
+                        .flex_col()
+                        .child(
+                            v_flex()
+                                .id("prompt-history-results")
+                                .w_full()
+                                .min_h_0()
+                                .max_h(rems(240. / 16.))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.live.history_scroll)
+                                .children(rows),
+                        )
+                        .vertical_scrollbar(&self.live.history_scroll),
                 )
                 .children(empty.then(|| {
                     div()

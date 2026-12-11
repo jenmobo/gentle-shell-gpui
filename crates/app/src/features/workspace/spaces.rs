@@ -109,6 +109,37 @@ impl Workspace {
             .collect()
     }
 
+    /// A click on a workspace's row: switch to it; when it is the shown one
+    /// while a machine is selected, make it the selection again. A tab of
+    /// this computer comes back when it has one, and the keyboard returns
+    /// to the window, so ⌘O, ⌘T and the other shortcuts act here.
+    pub(super) fn select_workspace(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index != self.current {
+            self.switch_workspace(index, window, cx);
+            return;
+        }
+        let space = &self.spaces[index];
+        let shown_remote = space
+            .tabs
+            .get(space.active)
+            .is_some_and(|tab| self.tab_machine(&tab.state, cx).is_some());
+        let local = space
+            .tabs
+            .iter()
+            .rposition(|tab| self.tab_machine(&tab.state, cx).is_none());
+        match local {
+            Some(local) if shown_remote => self.activate(local, window, cx),
+            _ => self.focus_active(window, cx),
+        }
+        self.selected_machine = None;
+        cx.notify();
+    }
+
     pub(super) fn switch_workspace(
         &mut self,
         index: usize,
@@ -133,6 +164,8 @@ impl Workspace {
             // root handle focused so the window-level shortcuts stay
             // reachable there.
             self.focus_active(window, cx);
+            // It is the selection now, not a machine.
+            self.selected_machine = None;
         }
         self.spaces[index].last_active = workspaces::now();
         self.remember_folder(self.spaces[index].root.clone());
@@ -237,7 +270,14 @@ impl Workspace {
     /// The sidebar header: pick a folder, [`Self::set_root`] to it and move
     /// the focused agent there too, so the files shown are the ones it works
     /// on. An agent with a conversation asks first (it restarts fresh).
+    /// With a pane of another machine focused, that machine's explorer
+    /// instead, to show another of its folders in the tab
+    /// ([`Self::browse_focused_machine`]).
     pub fn choose_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(fingerprint) = self.focused_machine(cx) {
+            self.browse_focused_machine(fingerprint, window, cx);
+            return;
+        }
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -407,8 +447,14 @@ impl Workspace {
         self.forget_closed_in(index);
         for tab in space.tabs {
             for pane in tab.leaves() {
-                // Dropping a session drops its PiProcess, which shuts the backend down.
-                self.panes.remove(&pane);
+                // An agent a server runs is left running there, detached,
+                // as "Leave running in background" leaves it; a tab not
+                // built yet never attached. Dropping any other session
+                // drops its PiProcess, which shuts the backend down.
+                if let Some(agent) = self.pane_agent(pane, cx) {
+                    agent.update(cx, |agent, _| agent.leave_running());
+                }
+                self.drop_pane(pane, cx);
             }
         }
         if self.current > index {
@@ -657,6 +703,48 @@ mod tests {
         assert_eq!(roots.borrow().as_slice(), std::slice::from_ref(&folder.0));
     }
 
+    /// Open here (⌘↵) in the explorer opens Gentle Shell in that folder: a
+    /// new workspace comes with an agent tab, shown; choosing the same folder
+    /// again shows that agent instead of opening a second one.
+    #[gpui::test]
+    fn open_here_opens_an_agent_in_the_folder(cx: &mut TestAppContext) {
+        let folder = Folder::new("open-here");
+        // A folder that's gone, so the agent starts no backend.
+        let chosen = folder.0.join("gone");
+        type Captured = Entity<Workspace>;
+        let captured: Rc<RefCell<Option<Captured>>> = Rc::default();
+        let out = captured.clone();
+        with_workspace(cx, Vec::new(), 0, move |_, _, cx| {
+            *out.borrow_mut() = Some(cx.entity());
+        });
+        let workspace = captured.borrow_mut().take().unwrap();
+        for _ in 0..2 {
+            cx.update(|cx| {
+                let window = cx.windows()[0];
+                window
+                    .update(cx, |_, window, cx| {
+                        workspace.update(cx, |ws, cx| ws.open_explorer(window, cx))
+                    })
+                    .unwrap();
+                let Some((Overlay::Explorer(view), _)) = &workspace.read(cx).overlay else {
+                    panic!("the explorer must be open");
+                };
+                let chosen = chosen.clone();
+                view.clone()
+                    .update(cx, |_, cx| cx.emit(ExplorerEvent::OpenAgent(chosen)));
+            });
+            cx.run_until_parked();
+            cx.read(|cx| {
+                let ws = workspace.read(cx);
+                assert_eq!(ws.spaces.len(), 1);
+                assert_eq!(ws.spaces[ws.current].tabs.len(), 1, "one agent, never two");
+                let pane = ws.focused_pane().expect("the agent is shown");
+                assert_eq!(ws.panes[&pane].item.kind, PaneKind::Agent);
+                assert!(ws.overlay.is_none());
+            });
+        }
+    }
+
     /// A tab opened with its own folder while no workspace is open (a file
     /// from the explorer, a resumed session, a setup terminal) makes that
     /// folder the first workspace.
@@ -836,11 +924,13 @@ mod tests {
             path: None,
             session: None,
             title: None,
+            served: None,
         };
         let tab = |id, layout: PaneTree<SavedPane>, focused| Tab {
             id,
             pinned: false,
             state: TabState::Unbuilt(SavedTab {
+                stamps: Default::default(),
                 layout,
                 pinned: false,
                 focused,

@@ -9,6 +9,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
+use gentle_core::command_key;
 use gentle_core::commands::Screen;
 use gentle_core::fuzzy::{FileEntry, Needle};
 
@@ -39,6 +40,8 @@ pub enum PaletteAction {
     History,
     Devices,
     Settings,
+    /// Configuration → Remote access, where machines are added.
+    AddMachine,
     /// Create (if missing) and open the user's `keymap.json`.
     OpenKeymap,
     /// Re-read `keymap.json` and rebind every shortcut.
@@ -132,6 +135,14 @@ pub enum PaletteAction {
     },
     /// Show the workspace at a recent folder, creating it when there is none.
     OpenFolder(PathBuf),
+    /// Select the machine whose key it is, as its row in the sidebar's
+    /// Machines does: ⌘O browses its folders.
+    SelectMachine(String),
+    /// Show the tab following a machine's session, or open one: another
+    /// machine's, or one of this machine's that no tab holds.
+    OpenRemoteSession(crate::features::remote::SessionRef),
+    /// Pick a folder on the machine whose key it is to start a session in.
+    NewRemoteSession(String),
     OpenFile(PathBuf),
     /// Asks for confirmation before running `git switch`.
     SwitchBranch(String),
@@ -249,6 +260,9 @@ pub struct TabRow {
     pub icon: IconName,
     /// The tab on screen.
     pub current: bool,
+    /// Instead of a tab, one of this machine's sessions no tab holds,
+    /// listed under `workspace`: choosing it opens a tab attached to it.
+    pub detached: Option<crate::features::remote::SessionRef>,
 }
 
 pub struct PaletteInput {
@@ -309,6 +323,8 @@ pub struct PaletteView {
     rows: Vec<Row>,
     lines: Vec<Line>,
     scroll: ScrollHandle,
+    /// The workspace switcher's keys, one cap each, for the footer.
+    switch_keys: Vec<SharedString>,
     _subscriptions: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
 }
@@ -386,6 +402,7 @@ impl PaletteView {
             rows: Vec::new(),
             lines: Vec::new(),
             scroll: ScrollHandle::new(),
+            switch_keys: switch_keys(cx),
             _subscriptions: vec![subscription],
             _tasks: vec![files, branches],
         };
@@ -437,4 +454,18 @@ impl PaletteView {
         self.refresh_rows(cx);
         cx.notify();
     }
+}
+
+/// The workspace switcher's keys as caps: ⌃ ⌘ K on a Mac; elsewhere Ctrl Alt
+/// K, with the command key chosen in Ctrl's place (Super Alt K).
+fn switch_keys(cx: &App) -> Vec<SharedString> {
+    if cfg!(target_os = "macos") {
+        return ["⌃", "⌘", "K"].map(SharedString::from).to_vec();
+    }
+    let (command, desktop) = crate::shared::command_key::current(cx);
+    let keys = command_key::keys("ctrl-cmd-k", "ctrl-alt-k", command, desktop);
+    command_key::display(&keys, desktop)
+        .split('+')
+        .map(|cap| SharedString::from(cap.to_owned()))
+        .collect()
 }

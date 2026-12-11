@@ -47,8 +47,11 @@ impl Workspace {
         can_expand: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // No scrollbar: the 42 px rail leaves 7 px beside its 28 px tiles at
+        // 100 %, less than the kit's thumb with its inset, which would cover them.
         let mut list = v_flex()
             .id("compact-workspaces")
+            .track_scroll(&self.tab_list.rail)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -57,7 +60,7 @@ impl Workspace {
             .px(rems(RAIL_INSET / 16.))
             .gap_1();
 
-        for space in self.sidebar_spaces() {
+        for space in self.sidebar_spaces(cx) {
             let index = space.index;
             let color = space.mark.hue();
             let tabs = self.sidebar_tabs(index, cx);
@@ -199,6 +202,9 @@ impl Workspace {
                             h_flex()
                                 .id(SharedString::from(format!("compact-pane-{tab_id}-{leaf}")))
                                 .relative()
+                                .when(leaf == 0, |d| {
+                                    d.child(self.track_tab_row(tab_id, TabListKind::Rail))
+                                })
                                 .mt_px()
                                 .w(rems(TILE_WIDTH / 16.))
                                 .h(rems(SESSION_HEIGHT / 16.))
@@ -255,6 +261,7 @@ impl Workspace {
                 let row = h_flex()
                     .id(("compact-tab", tab.id))
                     .relative()
+                    .child(self.track_tab_row(tab.id, TabListKind::Rail))
                     .mt_px()
                     .w(rems(TILE_WIDTH / 16.))
                     .h(rems(SESSION_HEIGHT / 16.))
