@@ -158,7 +158,107 @@ h1:focus { outline: none }
 .foot { flex: none; padding: var(--gap) var(--section) var(--gap); display: grid; gap: var(--gutter) }
 .time { font: var(--tab-size) var(--mono); color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums }
 
-/* Inbox by state */
+/* Phone Inbox and Spaces keep their denser rows and navigation local. */
+.session-page { width: 100%; max-width: 42rem; margin: 0 auto; min-width: 0 }
+.session-page .topbar { justify-content: space-between; padding: 0 var(--inset) }
+.session-brand { display: flex; align-items: center; gap: var(--gutter); min-width: 0; font-weight: 720; overflow-wrap: anywhere }
+.session-brand svg { color: var(--petal); width: 1.25rem; height: 1.25rem }
+.session-page .pri { flex: 0 1 auto; min-width: 0 }
+.session-page .pri > span { height: auto; min-height: 36px; padding: var(--gutter) var(--gap); overflow-wrap: anywhere }
+.session-menu { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); margin: 0; border-radius: 0; border-inline: 0; border-bottom: 0; gap: 0 }
+.session-menu a { flex-direction: column; padding: 4px 2px; gap: 2px; font-size: var(--meta-size); line-height: 1.2; white-space: normal; overflow: visible; overflow-wrap: anywhere; text-align: center }
+.session-menu a:focus-visible { outline-offset: -2px }
+.session-menu .tab-label { max-width: 100% }
+.session-menu .tab-icon { position: relative; display: flex; align-items: center; gap: 4px; flex: none }
+.session-menu .tab-icon .ct { position: absolute; top: -2px; left: calc(100% - 4px) }
+.session-scroll { padding: 3px calc(var(--inset) + 3px) var(--section) }
+.workspace-detail > .navbar { display: grid; grid-template-columns: 44px minmax(0, 1fr) 44px; padding-inline: var(--gap); text-align: center }
+@media (min-width: 42rem) {
+  .session-page .topbar, .workspace-detail > .navbar { order: -2 }
+  .session-menu { order: -1; margin: 0 var(--inset) var(--gap); border: 1px solid var(--edge); border-radius: var(--panel-radius); gap: 2px }
+  .session-menu a { flex-direction: row; gap: 4px; font-size: var(--tab-size) }
+  .session-menu .tab-icon .ct { position: static }
+}
+.session-hero { margin: var(--section) 0 var(--inset); overflow-wrap: anywhere }
+.session-hero .eyebrow { font-family: var(--mono) }
+.session-hero h1 { margin: var(--gutter) 0; font-size: 2rem; letter-spacing: -.045em; line-height: 1.12 }
+.session-summary, .session-empty { color: var(--muted); font-size: var(--tab-size) }
+.session-empty { margin: var(--section) 0 }
+.session-search { display: flex; align-items: center; gap: var(--gap); min-height: 46px; padding: 0 var(--inset); background: var(--well); border: 1px solid var(--line); border-radius: var(--row-radius); color: var(--muted) }
+.session-search:focus-within { outline: 2px solid var(--petal); outline-offset: 2px }
+.session-search input { width: 100%; min-width: 0; min-height: 44px; border: 0; background: none; outline: 0; font-size: var(--title-size); color: var(--fg) }
+.session-search input::placeholder { color: var(--muted) }
+.session-page .flt { margin: var(--gutter) 0; padding: 0 3px }
+.session-page .fb { max-width: 100% }
+.session-page .fb > span { max-width: 100%; height: auto; min-height: 32px; white-space: normal; overflow-wrap: anywhere }
+.session-page .shead { padding-left: var(--gutter); padding-right: var(--gutter) }
+.session-page .shead .eyebrow { color: var(--fg); text-transform: none; font-size: var(--tab-size); letter-spacing: 0 }
+.session-page .shead .count { margin-left: auto }
+.session-page .shead .tw { margin-left: 0 }
+.session-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--muted) }
+.shead.need .session-dot { background: var(--warning) }
+.shead.error .session-dot { background: var(--error) }
+.shead.working .session-dot { background: var(--info) }
+.session-page .session-rows { display: block; background: var(--surface); border: 1px solid var(--edge); border-radius: var(--panel-radius) }
+.session-rows > li + li { border-top: 1px solid var(--edge) }
+.card.session-row { display: flex; align-items: center; gap: var(--gap); min-height: 52px; padding: var(--gap) var(--inset); border: 0; background: transparent }
+.card.session-row:hover { background: var(--hover) }
+.card.session-row:focus-visible, .space-row:focus-visible, .workspace-agent:focus-visible { outline-offset: -2px }
+.card.session-row::after { content: none }
+.project-icon { flex: none; display: grid; place-items: center; width: 2.1rem; height: 2.1rem; border-radius: var(--row-radius); background: var(--raised); color: var(--petal); font-weight: 700 }
+.session-copy { flex: 1; min-width: 0; display: grid; justify-items: start; gap: 2px; overflow-wrap: anywhere }
+.session-copy small { color: var(--muted); font-size: var(--tab-size) }
+.session-copy .st { margin: 0; height: auto; min-height: 22px; white-space: normal }
+.session-tail { display: flex; flex: none; align-items: center; gap: var(--gutter); color: var(--muted) }
+.session-tail .time { font-size: var(--meta-size) }
+.space-machine h2 { display: flex; align-items: center; gap: var(--gap); margin: var(--section) 0 var(--gap); font-size: var(--tab-size); overflow-wrap: anywhere }
+.space-machine h2 svg { color: var(--muted) }
+.space-row { display: flex; align-items: center; gap: var(--gap); min-height: 44px; padding: 4px var(--gap); margin-bottom: 2px; background: var(--panel); border-radius: var(--row-radius); font-size: var(--body-size) }
+.space-row:hover { background: var(--hover) }
+.space-row > svg { color: var(--muted) }
+.space-row .project-icon { width: 1.625rem; height: 1.625rem; border-radius: var(--small-radius); color: var(--space-ink, var(--muted)); background: color-mix(in srgb, currentColor 18%, transparent); font-size: var(--tab-size) }
+/* The phone uses Gentleman-Cute. Use the existing roles; the desktop derives
+   its teal and purple by rotating the info hue, and champagne is its heading. */
+.space-row [data-color=accent] { --space-ink: var(--petal) }
+.space-row [data-color=info] { --space-ink: var(--info) }
+.space-row [data-color=teal] { --space-ink: hsl(172 67% 80%) }
+.space-row [data-color=success] { --space-ink: var(--success) }
+.space-row [data-color=champagne] { --space-ink: #E0C27A }
+.space-row [data-color=warning] { --space-ink: var(--warning) }
+.space-row [data-color=danger] { --space-ink: var(--error) }
+.space-row [data-color=purple] { --space-ink: hsl(275 67% 80%) }
+.space-row .space-path { font: var(--meta-size) var(--mono) }
+.space-count { flex: none; min-width: 1.5rem; text-align: center; color: var(--muted); font: var(--tab-size) var(--mono); font-variant-numeric: tabular-nums }
+/* Only the tab list scrolls horizontally; grid, options and add reserve their space. */
+.workspace-switcher { flex: none; display: flex; min-width: 0; gap: var(--gutter); padding: 0 var(--gap); align-items: start }
+.workspace-tabs { flex: 0 1 auto; min-width: 0; display: flex; gap: var(--gutter); overflow-x: auto; overscroll-behavior-x: contain }
+.workspace-tab { flex: none; display: flex; max-width: min(100%, 15rem); min-width: 0; border-radius: var(--row-radius); background: var(--surface) }
+.workspace-tab.selected { background: var(--raised); color: var(--petal) }
+.workspace-agent { display: flex; align-items: center; min-width: 0; min-height: 44px; padding: 0 var(--inset); border-radius: var(--row-radius); color: var(--muted); font-size: var(--tab-size) }
+.workspace-agent-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+.workspace-agent:hover { background: var(--hover) }
+.workspace-agent[aria-current=page], .workspace-tab .iconbtn { color: inherit }
+.workspace-tab .iconbtn:focus-visible { outline-offset: -2px }
+.workspace-tab .iconbtn svg { width: .875rem; height: .875rem }
+.workspace-detail button:disabled { color: var(--muted); opacity: .55 }
+.workspace-notice { padding-inline: var(--inset); overflow-wrap: anywhere }
+.workspace-detail .empty .btn { max-width: 100%; overflow-wrap: anywhere }
+.workspace-body { padding-inline: var(--inset) }
+.workspace-card { display: grid; justify-items: start; gap: var(--inset); max-width: 36rem; margin: var(--section) auto; padding: var(--section);
+  background: var(--surface); border: 1px solid var(--edge); border-radius: var(--panel-radius) }
+.workspace-card-head { width: 100%; display: flex; align-items: center; gap: var(--gap); min-width: 0 }
+.workspace-card-head h2 { font-size: var(--title-size) }
+.workspace-card .btn { max-width: 100%; overflow-wrap: anywhere }
+.workspace-menu { position: fixed; z-index: 10; width: 16rem; overflow: auto; overscroll-behavior: contain; display: grid; padding: var(--gutter);
+  background: var(--surface); border: 1px solid var(--edge); border-radius: var(--panel-radius) }
+.workspace-menu button { min-height: 44px; padding: var(--gutter) var(--gap); border-radius: var(--row-radius); overflow-wrap: anywhere }
+.workspace-menu button:hover, .workspace-menu button:focus-visible { background: var(--hover); outline-offset: -2px }
+.workspace-menu .workspace-picker-item { display: flex; align-items: center; gap: var(--gap) }
+.workspace-menu small { display: block; color: var(--muted) }
+.workspace-menu button[aria-disabled=true] { color: var(--muted); cursor: not-allowed }
+.workspace-menu .workspace-danger:not([aria-disabled=true]) { color: var(--error) }
+
+/* Shared cards and list headings. */
 .notice { display: flex; align-items: center; gap: var(--gap); margin: 0 var(--gap) var(--gutter); padding: var(--gap) var(--inset); border-radius: var(--row-radius); background: var(--surface); border: 1px solid var(--edge); color: var(--muted); font-size: var(--tab-size) }
 .notice b { color: var(--fg); font-weight: 600 }
 .notice.bad { border-color: color-mix(in srgb, var(--error) 40%, transparent) }
